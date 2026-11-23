@@ -1,0 +1,15 @@
+# Team rule: no Markdown files in this repository
+*.md
+*.MD
+
+# Build outputs and caches
+build/
+__pycache__/
+*.pyc
+
+# Temporary files from atomic writes
+*.tmp
+*.partial
+
+# Raw downloads (re-downloadable, may carry third-party licences)
+data/raw/

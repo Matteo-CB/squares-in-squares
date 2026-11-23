@@ -1,0 +1,827 @@
+// super_optimizer.cpp (v2)
+// O(n) Spatial-Hashed Simultaneous (x, y, a, L) Homotopy L-BFGS +
+// Large Neighborhood Search (lns_zone) + Localized Seam/Corner Kick (lkick) +
+// Pit-Flip + Cross-Puzzle Drop-Squeeze (n+1 -> n) & Void-Insert (n-1 -> n)
+//
+// Usage:
+//   ./super_optimizer <mode> <n> <L_bar> <init_file> <out_file> [seed] [time_sec]
+//     mode: shrink | lkick | lns_zone | pit_flip | drop_squeeze | insert_relax
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+constexpr double PI = 3.141592653589793238462643383279502884;
+constexpr double HALF_PI = PI * 0.5;
+constexpr double TARGET_SIDE = 1.0 + 2.5e-9;
+constexpr double CERT_SIDE = 1.0 + 1.5e-9;
+constexpr double CELL_SIZE = 1.45;
+
+struct State {
+    int n = 0;
+    std::vector<double> x, y, a;
+};
+
+static inline double fold_angle(double a) {
+    a = std::fmod(a, HALF_PI);
+    if (a < 0.0) a += HALF_PI;
+    if (a >= HALF_PI - 1e-15 || a < 1e-15) a = 0.0;
+    return a;
+}
+
+static double normalize_and_measure(State& st) {
+    double x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30;
+    for (int i = 0; i < st.n; ++i) {
+        st.a[i] = fold_angle(st.a[i]);
+        double h = 0.5 * (std::cos(st.a[i]) + std::sin(st.a[i]));
+        x0 = std::min(x0, st.x[i] - h);
+        x1 = std::max(x1, st.x[i] + h);
+        y0 = std::min(y0, st.y[i] - h);
+        y1 = std::max(y1, st.y[i] + h);
+    }
+    for (int i = 0; i < st.n; ++i) {
+        st.x[i] -= x0;
+        st.y[i] -= y0;
+    }
+    return std::max(x1 - x0, y1 - y0);
+}
+
+static bool load_state(const std::string& path, State& st) {
+    std::ifstream ifs(path);
+    if (!ifs.good()) return false;
+    int n = 0;
+    if (!(ifs >> n) || n <= 0) return false;
+    st.n = n;
+    st.x.resize(n);
+    st.y.resize(n);
+    st.a.resize(n);
+    for (int i = 0; i < n; ++i) {
+        if (!(ifs >> st.x[i] >> st.y[i] >> st.a[i])) return false;
+    }
+    return true;
+}
+
+static bool save_state(const std::string& path, const State& st, double L) {
+    std::ofstream ofs(path);
+    if (!ofs.good()) return false;
+    ofs << std::setprecision(17);
+    ofs << st.n << " " << L << "\n";
+    for (int i = 0; i < st.n; ++i) {
+        ofs << st.x[i] << " " << st.y[i] << " " << st.a[i] << "\n";
+    }
+    ofs.flush();
+    return ofs.good();
+}
+
+struct SpatialEval {
+    int nx = 0, ny = 0;
+    std::vector<int> head, next;
+    std::vector<double> c, s, he;
+
+    // Evaluate F = w_L * L + E_wall(x,y,a;L) + E_overlap(x,y,a) and analytical gradient (gx, gy, ga, gL).
+    double eval(
+        const State& st, double L, double w_L,
+        std::vector<double>& gx, std::vector<double>& gy, std::vector<double>& ga,
+        double& gL, double& max_viol, bool compute_grad = true, double side = TARGET_SIDE
+    ) {
+        const int n = st.n;
+        if (static_cast<int>(c.size()) < n) {
+            c.resize(n); s.resize(n); he.resize(n); next.resize(n);
+        }
+        if (compute_grad) {
+            gx.assign(n, 0.0);
+            gy.assign(n, 0.0);
+            ga.assign(n, 0.0);
+            gL = w_L;
+        }
+
+        double E = w_L * L;
+        max_viol = 0.0;
+
+        double x_lo = 1e30, x_hi = -1e30, y_lo = 1e30, y_hi = -1e30;
+        const double uv[4][2] = {{-0.5, -0.5}, {0.5, -0.5}, {0.5, 0.5}, {-0.5, 0.5}};
+
+        for (int i = 0; i < n; ++i) {
+            double ci = std::cos(st.a[i]);
+            double si = std::sin(st.a[i]);
+            c[i] = ci;
+            s[i] = si;
+            he[i] = 0.5 * side * (std::abs(ci) + std::abs(si));
+
+            double xi = st.x[i], yi = st.y[i];
+            if (xi < x_lo) x_lo = xi;
+            if (xi > x_hi) x_hi = xi;
+            if (yi < y_lo) y_lo = yi;
+            if (yi > y_hi) y_hi = yi;
+
+            for (int k = 0; k < 4; ++k) {
+                double u = uv[k][0], v = uv[k][1];
+                double rx = u * ci - v * si;
+                double ry = u * si + v * ci;
+                double cx = xi + rx;
+                double cy = yi + ry;
+                if (cx < 0.0) {
+                    double pen = -cx;
+                    if (pen > max_viol) max_viol = pen;
+                    E += pen * pen;
+                    if (compute_grad) {
+                        gx[i] -= 2.0 * pen;
+                        ga[i] += 2.0 * pen * ry;
+                    }
+                } else if (cx > L) {
+                    double pen = cx - L;
+                    if (pen > max_viol) max_viol = pen;
+                    E += pen * pen;
+                    if (compute_grad) {
+                        gx[i] += 2.0 * pen;
+                        ga[i] -= 2.0 * pen * ry;
+                        gL -= 2.0 * pen;
+                    }
+                }
+                if (cy < 0.0) {
+                    double pen = -cy;
+                    if (pen > max_viol) max_viol = pen;
+                    E += pen * pen;
+                    if (compute_grad) {
+                        gy[i] -= 2.0 * pen;
+                        ga[i] -= 2.0 * pen * rx;
+                    }
+                } else if (cy > L) {
+                    double pen = cy - L;
+                    if (pen > max_viol) max_viol = pen;
+                    E += pen * pen;
+                    if (compute_grad) {
+                        gy[i] += 2.0 * pen;
+                        ga[i] += 2.0 * pen * rx;
+                        gL -= 2.0 * pen;
+                    }
+                }
+            }
+        }
+
+        double ox = x_lo - 0.1;
+        double oy = y_lo - 0.1;
+        nx = std::max(1, static_cast<int>((x_hi - ox) / CELL_SIZE) + 1);
+        ny = std::max(1, static_cast<int>((y_hi - oy) / CELL_SIZE) + 1);
+        if (static_cast<int64_t>(nx) * ny > 250000) return 1e30;
+
+        head.assign(nx * ny, -1);
+        for (int i = 0; i < n; ++i) {
+            int ix = std::clamp(static_cast<int>((st.x[i] - ox) / CELL_SIZE), 0, nx - 1);
+            int iy = std::clamp(static_cast<int>((st.y[i] - oy) / CELL_SIZE), 0, ny - 1);
+            int cid = iy * nx + ix;
+            next[i] = head[cid];
+            head[cid] = i;
+        }
+
+        const double h = 0.5 * side;
+        auto pair_eval = [&](int i, int j) {
+            double dx = st.x[j] - st.x[i];
+            double dy = st.y[j] - st.y[i];
+            double broad = he[i] + he[j] + 1e-9;
+            if (std::abs(dx) >= broad || std::abs(dy) >= broad) return;
+
+            double ci = c[i], si = s[i], cj = c[j], sj = s[j];
+            double dot_c = ci * cj + si * sj;
+            double dot_s = -si * cj + ci * sj;
+            double sum_ext = h * (1.0 + std::abs(dot_c) + std::abs(dot_s));
+
+            double p1 = dx * ci + dy * si;
+            double p2 = -dx * si + dy * ci;
+            double p3 = dx * cj + dy * sj;
+            double p4 = -dx * sj + dy * cj;
+
+            double g1 = std::abs(p1) - sum_ext;
+            double g2 = std::abs(p2) - sum_ext;
+            double g3 = std::abs(p3) - sum_ext;
+            double g4 = std::abs(p4) - sum_ext;
+
+            int best_ax = 0;
+            double max_g = g1;
+            if (g2 > max_g) { max_g = g2; best_ax = 1; }
+            if (g3 > max_g) { max_g = g3; best_ax = 2; }
+            if (g4 > max_g) { max_g = g4; best_ax = 3; }
+
+            if (max_g < 0.0) {
+                double pen = -max_g;
+                if (pen > max_viol) max_viol = pen;
+                E += pen * pen;
+                if (compute_grad) {
+                    double coeff = -2.0 * pen;
+                    double sgn_c = (dot_c >= 0.0) ? 1.0 : -1.0;
+                    double sgn_s = (dot_s >= 0.0) ? 1.0 : -1.0;
+                    double dsum_ddt = h * (-sgn_c * dot_s + sgn_s * dot_c);
+                    double dga_i = dsum_ddt;
+                    double dga_j = -dsum_ddt;
+                    double dgx_j = 0.0, dgy_j = 0.0;
+
+                    if (best_ax == 0) {
+                        double sp = (p1 >= 0.0) ? 1.0 : -1.0;
+                        dgx_j = sp * ci; dgy_j = sp * si;
+                        dga_i += sp * p2;
+                    } else if (best_ax == 1) {
+                        double sp = (p2 >= 0.0) ? 1.0 : -1.0;
+                        dgx_j = -sp * si; dgy_j = sp * ci;
+                        dga_i += -sp * p1;
+                    } else if (best_ax == 2) {
+                        double sp = (p3 >= 0.0) ? 1.0 : -1.0;
+                        dgx_j = sp * cj; dgy_j = sp * sj;
+                        dga_j += sp * p4;
+                    } else {
+                        double sp = (p4 >= 0.0) ? 1.0 : -1.0;
+                        dgx_j = -sp * sj; dgy_j = sp * cj;
+                        dga_j += -sp * p3;
+                    }
+
+                    gx[j] += coeff * dgx_j;
+                    gy[j] += coeff * dgy_j;
+                    gx[i] -= coeff * dgx_j;
+                    gy[i] -= coeff * dgy_j;
+                    ga[i] += coeff * dga_i;
+                    ga[j] += coeff * dga_j;
+                }
+            }
+        };
+
+        const int off[4][2] = {{1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+        for (int iy = 0; iy < ny; ++iy) {
+            for (int ix = 0; ix < nx; ++ix) {
+                int cid = iy * nx + ix;
+                for (int i = head[cid]; i != -1; i = next[i]) {
+                    for (int j = next[i]; j != -1; j = next[j]) {
+                        pair_eval(i, j);
+                    }
+                    for (int d = 0; d < 4; ++d) {
+                        int jx = ix + off[d][0];
+                        int jy = iy + off[d][1];
+                        if (jx < 0 || jx >= nx || jy < 0 || jy >= ny) continue;
+                        int nid = jy * nx + jx;
+                        for (int j = head[nid]; j != -1; j = next[j]) {
+                            pair_eval(i, j);
+                        }
+                    }
+                }
+            }
+        }
+        return E;
+    }
+
+    bool is_strictly_valid(const State& st, double L) {
+        std::vector<double> d1, d2, d3;
+        double gL = 0.0, mv = 0.0;
+        eval(st, L + 1e-11, 0.0, d1, d2, d3, gL, mv, false, CERT_SIDE);
+        return mv <= 1e-12;
+    }
+};
+
+// Simultaneous L-BFGS (m = 10) over (x, y, a, L) if optimize_L==true, else fixed L
+static double lbfgs_run(
+    SpatialEval& se, State& st, double& L, double w_L, bool optimize_L,
+    int max_iters, double& out_mv
+) {
+    const int n = st.n;
+    const int dim = 3 * n + (optimize_L ? 1 : 0);
+    constexpr int M = 10;
+
+    std::vector<double> gx(n), gy(n), ga(n);
+    std::vector<double> g(dim), g_new(dim), d(dim);
+    std::vector<double> s_hist[M], y_hist[M];
+    double rho_hist[M], alpha_hist[M];
+    for (int k = 0; k < M; ++k) {
+        s_hist[k].assign(dim, 0.0);
+        y_hist[k].assign(dim, 0.0);
+    }
+
+    double gL = 0.0;
+    double E = se.eval(st, L, w_L, gx, gy, ga, gL, out_mv, true);
+    if (!optimize_L && out_mv <= 1e-11) return E;
+    for (int i = 0; i < n; ++i) {
+        g[i] = gx[i]; g[n + i] = gy[i]; g[2 * n + i] = ga[i];
+    }
+    if (optimize_L) g[3 * n] = gL;
+
+    int hist_len = 0, hist_pos = 0;
+    State trial = st;
+    std::vector<double> d1, d2, d3;
+    double dummy_gL = 0.0;
+    const double L_floor = std::sqrt(static_cast<double>(n));
+
+    for (int it = 0; it < max_iters; ++it) {
+        if (!optimize_L && (out_mv <= 1e-11 || E <= 1e-24)) break;
+
+        std::vector<double> q = g;
+        for (int k = hist_len - 1; k >= 0; --k) {
+            int idx = (hist_pos - 1 - (hist_len - 1 - k) + M * 100) % M;
+            double dot = 0.0;
+            for (int j = 0; j < dim; ++j) dot += s_hist[idx][j] * q[j];
+            alpha_hist[idx] = rho_hist[idx] * dot;
+            for (int j = 0; j < dim; ++j) q[j] -= alpha_hist[idx] * y_hist[idx][j];
+        }
+
+        double gamma = 1.0;
+        if (hist_len > 0) {
+            int last = (hist_pos - 1 + M) % M;
+            double sy = 0.0, yy = 0.0;
+            for (int j = 0; j < dim; ++j) {
+                sy += s_hist[last][j] * y_hist[last][j];
+                yy += y_hist[last][j] * y_hist[last][j];
+            }
+            if (yy > 1e-30 && sy > 0.0) gamma = std::clamp(sy / yy, 1e-6, 10.0);
+        } else {
+            double gnorm = 0.0;
+            for (int j = 0; j < dim; ++j) gnorm += g[j] * g[j];
+            gnorm = std::sqrt(gnorm);
+            if (gnorm > 1e-12) gamma = std::min(0.2, 0.04 / gnorm);
+        }
+
+        for (int j = 0; j < dim; ++j) d[j] = gamma * q[j];
+        for (int k = 0; k < hist_len; ++k) {
+            int idx = (hist_pos - hist_len + k + M * 100) % M;
+            double dot = 0.0;
+            for (int j = 0; j < dim; ++j) dot += y_hist[idx][j] * d[j];
+            double beta = rho_hist[idx] * dot;
+            for (int j = 0; j < dim; ++j) d[j] += s_hist[idx][j] * (alpha_hist[idx] - beta);
+        }
+
+        double dir_deriv = 0.0;
+        for (int j = 0; j < dim; ++j) {
+            d[j] = -d[j];
+            dir_deriv += d[j] * g[j];
+        }
+        if (dir_deriv >= 0.0) {
+            hist_len = 0;
+            for (int j = 0; j < dim; ++j) d[j] = -g[j];
+            dir_deriv = 0.0;
+            for (int j = 0; j < dim; ++j) dir_deriv -= g[j] * g[j];
+            if (dir_deriv >= -1e-30) break;
+        }
+
+        double max_d = 0.0;
+        for (int j = 0; j < dim; ++j) max_d = std::max(max_d, std::abs(d[j]));
+        double step = (max_d > 0.25) ? (0.25 / max_d) : 1.0;
+
+        bool accepted = false;
+        double E_new = E, mv_new = out_mv, L_trial = L;
+        for (int ls = 0; ls < 14; ++ls) {
+            for (int i = 0; i < n; ++i) {
+                trial.x[i] = st.x[i] + step * d[i];
+                trial.y[i] = st.y[i] + step * d[n + i];
+                trial.a[i] = st.a[i] + step * d[2 * n + i];
+            }
+            L_trial = optimize_L ? std::max(L_floor, L + step * d[3 * n]) : L;
+            E_new = se.eval(trial, L_trial, w_L, d1, d2, d3, dummy_gL, mv_new, false);
+            if (E_new <= E + 1e-4 * step * dir_deriv) {
+                accepted = true;
+                break;
+            }
+            step *= 0.45;
+        }
+        if (!accepted) {
+            if (hist_len > 0) { hist_len = 0; continue; }
+            break;
+        }
+
+        int slot = hist_pos;
+        double sy = 0.0;
+        for (int i = 0; i < n; ++i) {
+            s_hist[slot][i] = trial.x[i] - st.x[i];
+            s_hist[slot][n + i] = trial.y[i] - st.y[i];
+            s_hist[slot][2 * n + i] = trial.a[i] - st.a[i];
+        }
+        if (optimize_L) s_hist[slot][3 * n] = L_trial - L;
+
+        const double E_prev = E;
+        st = trial;
+        L = L_trial;
+        E = se.eval(st, L, w_L, gx, gy, ga, gL, out_mv, true);
+        for (int i = 0; i < n; ++i) {
+            g_new[i] = gx[i]; g_new[n + i] = gy[i]; g_new[2 * n + i] = ga[i];
+        }
+        if (optimize_L) g_new[3 * n] = gL;
+
+        for (int j = 0; j < dim; ++j) {
+            y_hist[slot][j] = g_new[j] - g[j];
+            sy += s_hist[slot][j] * y_hist[slot][j];
+        }
+        g.swap(g_new);
+
+        if (sy > 1e-26) {
+            rho_hist[slot] = 1.0 / sy;
+            hist_pos = (hist_pos + 1) % M;
+            if (hist_len < M) ++hist_len;
+        }
+        // Stagnation stop: compare against the energy BEFORE this step (E_new is the
+        // energy of the accepted point, i.e. the same point as E, so it cannot be used).
+        if (optimize_L && it > 30 &&
+            std::abs(E_prev - E) <= 1e-15 * std::max(1.0, std::abs(E))) break;
+    }
+    return E;
+}
+
+// Hard-box + scaled homotopy shrink:
+//   1. First tries hard-box compression at L_try = L_best - delta (so L CANNOT lazily expand!)
+//   2. If feasible, immediately bisects/squeezes L further downward!
+//   3. Also supports scaled homotopy (w_L proportional to sqrt(n)) clamped to <= L_best + 0.005.
+static bool hard_box_squeeze(
+    SpatialEval& se, State& cand, double& L_best, State& best_st,
+    double init_drop, int lbfgs_iters,
+    std::chrono::steady_clock::time_point t0, double budget
+) {
+    bool any = false;
+    const double L_floor = std::sqrt(static_cast<double>(cand.n));
+
+    // Step 1: Hard-box L-BFGS at L_try = L_best - init_drop
+    double L_try = std::max(L_floor + 1e-6, L_best - init_drop);
+    double L_cur = normalize_and_measure(cand);
+    if (L_cur > L_try) {
+        double scale = L_try / L_cur;
+        for (int i = 0; i < cand.n; ++i) {
+            cand.x[i] *= scale;
+            cand.y[i] *= scale;
+        }
+    }
+    double mv = 1.0;
+    lbfgs_run(se, cand, L_try, 0.0, false, lbfgs_iters, mv);
+
+    // If nearly feasible (tiny residual mv), test if expanding just by mv still beats L_best!
+    if (mv > 1e-11 && mv < init_drop * 0.65) {
+        double L_now = normalize_and_measure(cand);
+        double L_test = L_now * (1.0 + mv * 1.05 + 3e-9);
+        if (L_test < L_best - 1e-8) {
+            double sc = L_test / L_now;
+            for (int i = 0; i < cand.n; ++i) {
+                cand.x[i] *= sc;
+                cand.y[i] *= sc;
+            }
+            lbfgs_run(se, cand, L_test, 0.0, false, lbfgs_iters, mv);
+        }
+    }
+
+    if (mv <= 1e-11) {
+        double real_L = normalize_and_measure(cand);
+        if (real_L < L_best - 1e-9 && se.is_strictly_valid(cand, real_L)) {
+            best_st = cand;
+            L_best = real_L;
+            any = true;
+
+            // Step 2: Aggressive bisection squeeze downward from this newly improved basin!
+            double step = std::max(init_drop, 0.001);
+            while (step >= 1e-7) {
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (elapsed > budget) break;
+                double L_next = L_best - step;
+                if (L_next <= L_floor + 1e-6) { step *= 0.5; continue; }
+                State sub = best_st;
+                double sc = L_next / L_best;
+                for (int i = 0; i < sub.n; ++i) { sub.x[i] *= sc; sub.y[i] *= sc; }
+                double mv2 = 1.0;
+                lbfgs_run(se, sub, L_next, 0.0, false, lbfgs_iters, mv2);
+                if (mv2 <= 1e-11) {
+                    double rL = normalize_and_measure(sub);
+                    if (rL < L_best - 1e-9 && se.is_strictly_valid(sub, rL)) {
+                        best_st = sub;
+                        L_best = rL;
+                        if (step < 0.02) step *= 1.4;
+                        continue;
+                    }
+                }
+                step *= 0.42;
+            }
+        }
+    }
+    return any;
+}
+
+static bool continuous_shrink(
+    SpatialEval& se, State& cand, double& L_best, State& best_st,
+    int iters_per_stage, double w0 = 0.02
+) {
+    // Properly scaled w_L proportional to sqrt(n) so wall force actually compresses L!
+    double scale_w = std::sqrt(static_cast<double>(cand.n));
+    double L_cur = normalize_and_measure(cand);
+    double mv = 1.0;
+    const double weights[4] = {w0 * scale_w, w0 * 0.1 * scale_w, w0 * 0.01 * scale_w, w0 * 0.001 * scale_w};
+    for (int s = 0; s < 4; ++s) {
+        lbfgs_run(se, cand, L_cur, weights[s], true, iters_per_stage, mv);
+        if (L_cur > L_best + 0.01) L_cur = L_best; // prevent runaway expansion
+    }
+    double L_proj = std::min(L_best - 1e-8, std::max(L_cur, normalize_and_measure(cand)));
+    if (L_proj <= std::sqrt(static_cast<double>(cand.n))) L_proj = L_cur;
+    lbfgs_run(se, cand, L_proj, 0.0, false, iters_per_stage * 2, mv);
+    if (mv > 1e-11 && mv < 0.005) {
+        double L_now = normalize_and_measure(cand);
+        double L_exp = L_now * (1.0 + mv * 1.05 + 3e-9);
+        if (L_exp < L_best - 1e-9) {
+            double sc = L_exp / L_now;
+            for (int i = 0; i < cand.n; ++i) { cand.x[i] *= sc; cand.y[i] *= sc; }
+            lbfgs_run(se, cand, L_exp, 0.0, false, iters_per_stage, mv);
+        }
+    }
+    double real_L = normalize_and_measure(cand);
+    if (mv <= 1e-11 && real_L < L_best - 1e-9 && se.is_strictly_valid(cand, real_L)) {
+        best_st = cand;
+        L_best = real_L;
+        return true;
+    }
+    return false;
+}
+
+// Localized cluster kick (lkick)
+static void apply_lkick(State& st, double L, std::mt19937_64& rng, double sigma_pos, double sigma_ang) {
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::normal_distribution<double> norm(0.0, 1.0);
+
+    std::vector<int> focus_pool;
+    for (int i = 0; i < st.n; ++i) {
+        bool tilted = (st.a[i] > 1e-3 && st.a[i] < HALF_PI - 1e-3);
+        bool near_wall = (st.x[i] < 3.0 || st.x[i] > L - 3.0 || st.y[i] < 3.0 || st.y[i] > L - 3.0);
+        if (tilted || near_wall) focus_pool.push_back(i);
+    }
+    double cx, cy;
+    if (!focus_pool.empty() && u01(rng) < 0.85) {
+        int anchor = focus_pool[rng() % focus_pool.size()];
+        cx = st.x[anchor]; cy = st.y[anchor];
+    } else {
+        cx = L * u01(rng); cy = L * u01(rng);
+    }
+
+    double radius = 1.5 + 4.0 * u01(rng);
+    double r2 = radius * radius;
+    bool flip_some = (u01(rng) < 0.25);
+
+    for (int i = 0; i < st.n; ++i) {
+        double dx = st.x[i] - cx, dy = st.y[i] - cy;
+        double d2 = dx * dx + dy * dy;
+        if (d2 <= r2) {
+            double w = 1.0 - std::sqrt(d2) / radius;
+            st.x[i] = std::clamp(st.x[i] + w * sigma_pos * norm(rng), 0.35, std::max(0.35, L - 0.35));
+            st.y[i] = std::clamp(st.y[i] + w * sigma_pos * norm(rng), 0.35, std::max(0.35, L - 0.35));
+            if (flip_some && u01(rng) < 0.35) {
+                st.a[i] = HALF_PI - st.a[i];
+            } else {
+                st.a[i] += w * sigma_ang * norm(rng);
+            }
+        }
+    }
+}
+
+// Large Neighborhood Search (lns_zone): strongly destroy a corner or seam end-cap zone (10..28 squares)
+static void apply_lns_zone(State& st, double L, std::mt19937_64& rng) {
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::normal_distribution<double> norm(0.0, 1.0);
+
+    // Pick one of the 4 corners (70%) or a tilted-to-upright seam point (30%)
+    double cx, cy;
+    if (u01(rng) < 0.70) {
+        int corner = rng() % 4;
+        cx = (corner & 1) ? (L - 1.5) : 1.5;
+        cy = (corner & 2) ? (L - 1.5) : 1.5;
+    } else {
+        std::vector<int> tilted;
+        for (int i = 0; i < st.n; ++i) {
+            if (st.a[i] > 0.02 && st.a[i] < HALF_PI - 0.02) tilted.push_back(i);
+        }
+        if (!tilted.empty()) {
+            int p = tilted[rng() % tilted.size()];
+            cx = st.x[p]; cy = st.y[p];
+        } else {
+            cx = L * u01(rng); cy = L * u01(rng);
+        }
+    }
+
+    double radius = 2.5 + 3.0 * u01(rng);
+    double r2 = radius * radius;
+    std::vector<int> zone;
+    for (int i = 0; i < st.n; ++i) {
+        double dx = st.x[i] - cx, dy = st.y[i] - cy;
+        if (dx * dx + dy * dy <= r2) zone.push_back(i);
+    }
+    if (zone.size() > 28) {
+        std::shuffle(zone.begin(), zone.end(), rng);
+        zone.resize(28);
+    }
+
+    int strategy = rng() % 3;
+    for (int i : zone) {
+        if (strategy == 0) {
+            // Moderate rattle + random angle re-seeding
+            st.x[i] = std::clamp(st.x[i] + 0.25 * norm(rng), 0.4, L - 0.4);
+            st.y[i] = std::clamp(st.y[i] + 0.25 * norm(rng), 0.4, L - 0.4);
+            st.a[i] = (u01(rng) < 0.4) ? 0.0 : (HALF_PI * u01(rng));
+        } else if (strategy == 1) {
+            // Swap positions of pairs inside the zone + angle perturbation
+            int j = zone[rng() % zone.size()];
+            std::swap(st.x[i], st.x[j]);
+            std::swap(st.y[i], st.y[j]);
+            st.a[i] += 0.35 * norm(rng);
+        } else {
+            // Mirror tilt + small shift
+            st.x[i] = std::clamp(st.x[i] + 0.15 * norm(rng), 0.4, L - 0.4);
+            st.y[i] = std::clamp(st.y[i] + 0.15 * norm(rng), 0.4, L - 0.4);
+            st.a[i] = HALF_PI - st.a[i] + 0.15 * norm(rng);
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc < 6) {
+        std::cerr << "Usage: " << argv[0]
+                  << " <mode> <n> <L_bar> <init_file> <out_file> [seed] [time_sec]\n";
+        return 1;
+    }
+    std::string mode = argv[1];
+    int n = std::atoi(argv[2]);
+    double L_bar = std::atof(argv[3]);
+    std::string init_file = argv[4];
+    std::string out_file = argv[5];
+    uint64_t seed = (argc > 6) ? std::stoull(argv[6]) : 12345ULL;
+    double time_budget = (argc > 7) ? std::atof(argv[7]) : 15.0;
+
+    std::mt19937_64 rng(seed);
+    auto t0 = std::chrono::steady_clock::now();
+    SpatialEval se;
+
+    State best_st;
+    double L_best = L_bar;
+    bool improved = false;
+    int base_iters = (n <= 150) ? 140 : ((n <= 500) ? 100 : 75);
+
+    if (mode == "shrink" || mode == "quench" || mode == "lkick" || mode == "lns_zone" || mode == "pit_flip") {
+        State st;
+        if (!load_state(init_file, st) || st.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        double L0 = normalize_and_measure(st);
+        L_best = std::min(L_bar, L0);
+        best_st = st;
+
+        // First: direct hard-box squeeze + scaled homotopy!
+        {
+            State cand = best_st;
+            if (hard_box_squeeze(se, cand, L_best, best_st, 0.0005, base_iters * 2, t0, time_budget * 0.4)) {
+                improved = true;
+                std::cout << "[shrink n=" << n << "] NEW L=" << std::fixed << std::setprecision(9)
+                          << L_best << "\n" << std::flush;
+            }
+        }
+        if (mode == "quench") {
+            // Fast sweep: the hard-box squeeze above is the whole job.
+        } else if (mode == "shrink") {
+            State cand = best_st;
+            if (continuous_shrink(se, cand, L_best, best_st, base_iters * 2, 0.02)) {
+                improved = true;
+                std::cout << "[shrink2 n=" << n << "] NEW L=" << std::fixed << std::setprecision(9)
+                          << L_best << "\n" << std::flush;
+            }
+        } else {
+            int trial = 0;
+            const double drops[4] = {0.0004, 0.0015, 0.004, 0.012};
+            while (true) {
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (elapsed > time_budget) break;
+                ++trial;
+
+                State cand = best_st;
+                if (mode == "lns_zone") {
+                    apply_lns_zone(cand, L_best, rng);
+                } else if (mode == "pit_flip") {
+                    std::uniform_real_distribution<double> u01(0.0, 1.0);
+                    std::vector<int> tilted;
+                    for (int i = 0; i < n; ++i) {
+                        if (cand.a[i] > 0.02 && cand.a[i] < HALF_PI - 0.02) tilted.push_back(i);
+                    }
+                    if (!tilted.empty()) {
+                        int pick = tilted[rng() % tilted.size()];
+                        double cx = cand.x[pick], cy = cand.y[pick];
+                        double rad = 2.0 + 3.5 * u01(rng);
+                        double da = (u01(rng) - 0.5) * 0.30;
+                        bool mirror = (u01(rng) < 0.45);
+                        for (int idx : tilted) {
+                            double d2 = (cand.x[idx] - cx)*(cand.x[idx] - cx) + (cand.y[idx] - cy)*(cand.y[idx] - cy);
+                            if (d2 <= rad * rad) {
+                                cand.a[idx] = mirror ? (HALF_PI - cand.a[idx]) : (cand.a[idx] + da);
+                            }
+                        }
+                    } else {
+                        apply_lkick(cand, L_best, rng, 0.06, 0.12);
+                    }
+                } else {
+                    double sp = (trial % 3 == 0) ? 0.07 : ((trial % 3 == 1) ? 0.03 : 0.14);
+                    double sa = (trial % 3 == 0) ? 0.10 : ((trial % 3 == 1) ? 0.04 : 0.25);
+                    apply_lkick(cand, L_best, rng, sp, sa);
+                }
+
+                double drop = drops[trial % 4];
+                if (hard_box_squeeze(se, cand, L_best, best_st, drop, base_iters * 2, t0, time_budget)) {
+                    improved = true;
+                    std::cout << "[" << mode << " n=" << n << " t=" << std::fixed << std::setprecision(1)
+                              << elapsed << "s] NEW L=" << std::setprecision(9) << L_best << "\n" << std::flush;
+                }
+            }
+        }
+    } else if (mode == "drop_squeeze") {
+        State big;
+        if (!load_state(init_file, big) || big.n != n + 1) return 1;
+        double L_big = normalize_and_measure(big);
+        std::vector<int> cands;
+        for (int i = 0; i < big.n; ++i) {
+            double h = 0.5 * (std::cos(big.a[i]) + std::sin(big.a[i]));
+            bool wall = (big.x[i] - h < 0.08 || big.x[i] + h > L_big - 0.08 ||
+                         big.y[i] - h < 0.08 || big.y[i] + h > L_big - 0.08);
+            bool tilted = (big.a[i] > 1e-3 && big.a[i] < HALF_PI - 1e-3);
+            if (wall || tilted) cands.push_back(i);
+        }
+        std::shuffle(cands.begin(), cands.end(), rng);
+        if (cands.size() > 24) cands.resize(24);
+
+        for (int drop_idx : cands) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > time_budget) break;
+
+            State sub;
+            sub.n = n;
+            sub.x.reserve(n); sub.y.reserve(n); sub.a.reserve(n);
+            for (int i = 0; i < big.n; ++i) {
+                if (i == drop_idx) continue;
+                sub.x.push_back(big.x[i]);
+                sub.y.push_back(big.y[i]);
+                sub.a.push_back(big.a[i]);
+            }
+            if (hard_box_squeeze(se, sub, L_best, best_st, 0.001, base_iters * 2, t0, time_budget)) {
+                improved = true;
+                std::cout << "[drop_squeeze n=" << n << " drop=" << drop_idx << "] NEW L="
+                          << std::fixed << std::setprecision(9) << L_best << "\n" << std::flush;
+            }
+        }
+    } else if (mode == "insert_relax") {
+        State small;
+        if (!load_state(init_file, small) || small.n != n - 1) return 1;
+        double L_small = normalize_and_measure(small);
+        if (L_small >= L_best - 1e-5) return 0;
+
+        double dom_ang = PI * 0.25;
+        for (int i = 0; i < small.n; ++i) {
+            if (small.a[i] > 0.05 && small.a[i] < HALF_PI - 0.05) {
+                dom_ang = small.a[i];
+                break;
+            }
+        }
+        struct VoidPt { double dist2, x, y; };
+        std::vector<VoidPt> voids;
+        int G = std::min(40, std::max(14, static_cast<int>(L_small * 2.0)));
+        for (int gx_i = 0; gx_i < G; ++gx_i) {
+            double px = 0.5 + (L_small - 1.0) * (gx_i + 0.5) / G;
+            for (int gy_i = 0; gy_i < G; ++gy_i) {
+                double py = 0.5 + (L_small - 1.0) * (gy_i + 0.5) / G;
+                double md2 = 1e30;
+                for (int i = 0; i < small.n; ++i) {
+                    double dx = small.x[i] - px, dy = small.y[i] - py;
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 < md2) md2 = d2;
+                }
+                voids.push_back({md2, px, py});
+            }
+        }
+        std::sort(voids.begin(), voids.end(), [](const VoidPt& a, const VoidPt& b) { return a.dist2 > b.dist2; });
+        if (voids.size() > 10) voids.resize(10);
+
+        double angles[3] = {0.0, dom_ang, PI * 0.25};
+        for (const auto& vp : voids) {
+            for (double ang : angles) {
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (elapsed > time_budget) break;
+                State cand = small;
+                cand.n = n;
+                cand.x.push_back(vp.x);
+                cand.y.push_back(vp.y);
+                cand.a.push_back(ang);
+                if (hard_box_squeeze(se, cand, L_best, best_st, 0.001, base_iters * 2, t0, time_budget)) {
+                    improved = true;
+                    std::cout << "[insert_relax n=" << n << "] NEW L="
+                              << std::fixed << std::setprecision(9) << L_best << "\n" << std::flush;
+                }
+            }
+        }
+    } else {
+        std::cerr << "Unknown mode: " << mode
+                  << " (expected shrink|quench|lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
+        return 2;
+    }
+
+    if (improved && !save_state(out_file, best_st, L_best)) {
+        std::cerr << "Failed to write " << out_file << "\n";
+        return 3;
+    }
+    return 0;
+}

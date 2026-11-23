@@ -1,0 +1,4 @@
+# Submissions and solutions are stored byte-for-byte (no line-ending conversion)
+*.csv  -text
+*.json -text
+*.zip  binary
