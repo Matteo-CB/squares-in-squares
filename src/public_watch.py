@@ -84,8 +84,15 @@ def kaggle_bin() -> str:
     return k
 
 
+# The Kaggle CLI prints titles to stdout; on a Windows console (cp1252) a title with an
+# emoji makes it crash mid-listing, silently truncating the notebook / dataset lists
+# (69 of 215 notebooks were seen on 2026-11-24). Force UTF-8 for the child process.
+CHILD_ENV = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+
+
 def run(cmd, timeout=1800):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace",
+                          env=CHILD_ENV)
 
 
 # ----------------------------------------------------------------------------- stored L
