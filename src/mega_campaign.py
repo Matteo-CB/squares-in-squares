@@ -19,6 +19,11 @@ Strategies (all certified through merger.save_atomic_json, strict and monotone):
                           added in the freest window, local repack with the rest frozen
   expand                  blow the box up by 1+eps, jitter, recompress in stages, polish to
                           feasibility, Metropolis walk between basins, hard-box squeeze
+  deepflip                deep pit flip: rotate a heavily loaded / seam square straight into a
+                          clearance peak of its angle profile (crosses the 0-degree kink),
+                          re-settle its ~30 nearest squares, polish, hard-box squeeze
+  band                    corner-to-corner 45-degree band seed (band_generator.py, width and
+                          offset searched per n) relaxed by perturb-and-shrink, then kicks
 Maintenance (background thread): downward/upward closures after wins, deep strip cut,
 hourly merge + strict CSV validation, public notebook refresh every few hours,
 optional Kaggle submission and Google Drive (desktop mount) sync.
@@ -58,10 +63,14 @@ from goal_campaign import load_all_L, load_squares, write_state_file  # noqa: E4
 from merger import make_grid_solution, merge_solutions, save_atomic_json  # noqa: E402
 from validator import baseline_L, puzzle_score  # noqa: E402
 
-STRATEGIES = ["lkick", "lns", "pit", "insert", "drop", "vacancy", "generator", "slack_insert", "expand"]
+STRATEGIES = ["lkick", "lns", "pit", "insert", "drop", "vacancy", "generator", "slack_insert", "expand",
+              "deepflip", "band"]
 MODE_OF = {"lkick": "lkick", "lns": "lns_zone", "pit": "pit_flip", "insert": "insert_relax",
            "drop": "drop_squeeze", "vacancy": "homotopy_kick", "generator": "homotopy_kick",
-           "slack_insert": "repack", "expand": "expand_jitter"}
+           "slack_insert": "repack", "expand": "expand_jitter", "deepflip": "deep_flip",
+           "band": "perturb_shrink"}
+# constructions from scratch get a longer budget (the bandit measures gain per second)
+TIME_MULT = {"band": 2.0}
 
 STOP = threading.Event()
 LOG_LOCK = threading.Lock()
@@ -214,8 +223,17 @@ def build_job(strategy: str, n: int, L_map: dict, args, rng: random.Random):
     """Return (mode, n, L_bar, arr, movable) or None when the strategy does not apply."""
     sol = args.solutions_dir
     L_n = L_map[n][0]
-    if strategy in ("lkick", "lns", "pit", "expand"):
+    if strategy in ("lkick", "lns", "pit", "expand", "deepflip"):
         return MODE_OF[strategy], n, L_n, squares_of(sol, n), None
+    if strategy == "band":
+        from band_generator import random_band_start
+        if n < 80:
+            return None
+        try:
+            sq, _ = random_band_start(n, L_n, rng)
+        except ValueError:
+            return None
+        return "perturb_shrink", n, L_n, sq, None
     if strategy == "insert":
         if n - 1 < 4:
             return None
@@ -312,7 +330,8 @@ class Campaign:
             if spec is None:
                 return strategy, n, 0.0, time.time() - t0, "n/a"
             mode, n_t, L_bar, arr, movable = spec
-            out = run_binary(self.args.opt_bin, mode, n_t, L_bar, arr, seed, self.args.job_time, movable)
+            t_job = self.args.job_time * TIME_MULT.get(strategy, 1.0)
+            out = run_binary(self.args.opt_bin, mode, n_t, L_bar, arr, seed, t_job, movable)
             if out is not None and len(out) == n_t:
                 old = self.cache.get()[n_t][0]
                 ok, newL, msg = save_atomic_json(self.args.solutions_dir, n_t, out, method=f"mega_{strategy}", safety_scale=0.0)

@@ -5,7 +5,8 @@
 //
 // Usage:
 //   ./super_optimizer <mode> <n> <L_bar> <init_file> <out_file> [seed] [time_sec]
-//     mode: shrink | lkick | lns_zone | pit_flip | drop_squeeze | insert_relax
+//     mode: shrink | quench | lkick | lns_zone | pit_flip | deep_flip | expand_jitter | repack |
+//           homotopy | homotopy_kick | perturb_shrink | drop_squeeze | insert_relax
 
 #include <algorithm>
 #include <chrono>
@@ -702,6 +703,222 @@ static void apply_lns_zone(State& st, double L, std::mt19937_64& rng) {
     }
 }
 
+// Make a layout feasible for TARGET_SIDE squares by the smallest affine dilation that
+// lets L-BFGS remove every overlap (inputs certified with a smaller virtual side, or
+// generated with exact contacts, are infeasible by ~1e-8). On success st is normalised
+// and L is its side; returns false when no dilation up to 5 % works.
+static bool make_feasible(SpatialEval& se, State& st, double& L, int iters) {
+    double mv = 1.0;
+    State probe = st;
+    lbfgs_run(se, probe, L, 0.0, false, iters, mv);
+    double L_ok = L;
+    for (double e = 2e-7; mv > 1e-11 && e < 0.05; e *= 4.0) {
+        probe = st;
+        for (int i = 0; i < probe.n; ++i) { probe.x[i] *= 1.0 + e; probe.y[i] *= 1.0 + e; }
+        L_ok = L * (1.0 + e);
+        lbfgs_run(se, probe, L_ok, 0.0, false, iters, mv);
+    }
+    if (mv > 1e-11) return false;
+    st = probe;
+    L = std::min(L_ok, normalize_and_measure(st));
+    return true;
+}
+
+// SAT separation of two squares (side TARGET_SIDE): > 0 separated, < 0 = penetration
+// depth along the best separating axis (same formula as SpatialEval::eval).
+static inline double sat_gap(double xi, double yi, double ci, double si,
+                             double xj, double yj, double cj, double sj) {
+    const double h = 0.5 * TARGET_SIDE;
+    double dx = xj - xi, dy = yj - yi;
+    double dot_c = ci * cj + si * sj;
+    double dot_s = -si * cj + ci * sj;
+    double sum_ext = h * (1.0 + std::abs(dot_c) + std::abs(dot_s));
+    double g = std::abs(dx * ci + dy * si) - sum_ext;
+    g = std::max(g, std::abs(-dx * si + dy * ci) - sum_ext);
+    g = std::max(g, std::abs(dx * cj + dy * sj) - sum_ext);
+    g = std::max(g, std::abs(-dx * sj + dy * cj) - sum_ext);
+    return g;
+}
+
+// Contact pressure of every square: squeeze the box by 4e-4, let the packing settle,
+// and sum the residual overlaps each square takes part in (the net force vanishes at
+// equilibrium, the sum of the contact loads does not). The squares that carry the
+// largest load are the ones that block further compression.
+static std::vector<double> square_pressure(SpatialEval& se, const State& st, double L, int iters) {
+    const int n = st.n;
+    State p = st;
+    double Ls = L * (1.0 - 4e-4);
+    for (int i = 0; i < n; ++i) { p.x[i] *= Ls / L; p.y[i] *= Ls / L; }
+    double mv = 1.0;
+    lbfgs_run(se, p, Ls, 0.0, false, iters, mv);
+    std::vector<double> pres(n, 0.0), c(n), s(n);
+    for (int i = 0; i < n; ++i) { c[i] = std::cos(p.a[i]); s[i] = std::sin(p.a[i]); }
+    for (int i = 0; i < n; ++i) {
+        double he = 0.5 * (std::abs(c[i]) + std::abs(s[i]));
+        double w = std::max({0.0, he - p.x[i], p.x[i] + he - Ls, he - p.y[i], p.y[i] + he - Ls});
+        pres[i] += w;
+        for (int j = i + 1; j < n; ++j) {
+            double dx = p.x[j] - p.x[i], dy = p.y[j] - p.y[i];
+            if (std::abs(dx) > 1.5 || std::abs(dy) > 1.5) continue;
+            double g = sat_gap(p.x[i], p.y[i], c[i], s[i], p.x[j], p.y[j], c[j], s[j]);
+            if (g < 0.0) { pres[i] -= g; pres[j] -= g; }
+        }
+    }
+    return pres;
+}
+
+// Deep pit flip scan (after the method described in the public forum): for square tgt,
+// against its fixed neighbours (centre distance < 2.6) and the walls, scan the angle
+// over a full quarter turn in 1-degree steps and, for each angle, a 9 x 9 grid of
+// position offsets within +-0.18; the clearance profile c(theta) is the best
+// separation over the offsets. Local maxima more than 8 degrees away from the current
+// angle with c > -0.06 are the candidate pits on the far side of the 0-degree kink
+// that gradient methods cannot cross.
+struct FlipPeak { double clear, a, dx, dy; };
+
+static std::vector<FlipPeak> flip_peaks(const State& st, double L, int tgt) {
+    const int NA = 90, NG = 9;
+    const double OFF = 0.18;
+    std::vector<int> nb;
+    for (int j = 0; j < st.n; ++j) {
+        if (j == tgt) continue;
+        double dx = st.x[j] - st.x[tgt], dy = st.y[j] - st.y[tgt];
+        if (dx * dx + dy * dy < 2.6 * 2.6) nb.push_back(j);
+    }
+    std::vector<double> cj(nb.size()), sj(nb.size());
+    for (size_t k = 0; k < nb.size(); ++k) { cj[k] = std::cos(st.a[nb[k]]); sj[k] = std::sin(st.a[nb[k]]); }
+    std::vector<FlipPeak> prof(NA);
+    for (int ka = 0; ka < NA; ++ka) {
+        const double th = HALF_PI * ka / NA;
+        const double ci = std::cos(th), si = std::sin(th), he = 0.5 * TARGET_SIDE * (ci + si);
+        FlipPeak best{-1e30, th, 0.0, 0.0};
+        for (int gx = 0; gx < NG; ++gx) {
+            const double ox = -OFF + 2.0 * OFF * gx / (NG - 1);
+            const double px = st.x[tgt] + ox;
+            for (int gy = 0; gy < NG; ++gy) {
+                const double oy = -OFF + 2.0 * OFF * gy / (NG - 1);
+                const double py = st.y[tgt] + oy;
+                double cl = std::min({px - he, L - px - he, py - he, L - py - he});
+                if (cl <= best.clear) continue;
+                for (size_t k = 0; k < nb.size() && cl > best.clear; ++k) {
+                    cl = std::min(cl, sat_gap(px, py, ci, si, st.x[nb[k]], st.y[nb[k]], cj[k], sj[k]));
+                }
+                if (cl > best.clear) best = {cl, th, ox, oy};
+            }
+        }
+        prof[ka] = best;
+    }
+    const double a0 = fold_angle(st.a[tgt]);
+    std::vector<FlipPeak> peaks;
+    for (int ka = 0; ka < NA; ++ka) {
+        const FlipPeak& p = prof[ka];
+        if (p.clear < -0.06) continue;
+        if (p.clear < prof[(ka + NA - 1) % NA].clear || p.clear < prof[(ka + 1) % NA].clear) continue;
+        double d = std::abs(p.a - a0);
+        d = std::min(d, HALF_PI - d);
+        if (d < 8.0 * PI / 180.0) continue;
+        peaks.push_back(p);
+    }
+    std::sort(peaks.begin(), peaks.end(), [](const FlipPeak& u, const FlipPeak& v) { return u.clear > v.clear; });
+    if (peaks.size() > 3) peaks.resize(3);
+    return peaks;
+}
+
+// Perturb-and-shrink (after Gensane & Ryckelynck, Discrete Comput. Geom. 2005).
+// shrink_phase: from a feasible state, repeatedly shrink the box a little and
+// re-settle at fixed side; a jammed step is retried after random perturbations of
+// every square (fixed amplitudes 0.015 / 0.04 / 0.09, so the moves stay large enough
+// to change the contact graph even when the step is tiny), and the step is halved
+// only when all retries fail.
+static void shrink_phase(SpatialEval& se, State& cur, double& L, int iters, double step0, std::mt19937_64& rng,
+                         std::chrono::steady_clock::time_point t0, double budget) {
+    const double L_floor = std::sqrt(static_cast<double>(cur.n)) + 1e-6;
+    const double sigs[3] = {0.015, 0.04, 0.09};
+    std::normal_distribution<double> nrm(0.0, 1.0);
+    double step = step0;
+    const double step_max = std::max(step0, 0.004);
+    State trial;
+    while (step >= 1e-6) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (elapsed > budget) break;
+        double Lt = L - step;
+        if (Lt <= L_floor) { step *= 0.5; continue; }
+        bool ok = false;
+        double mv = 1.0;
+        for (int att = 0; att < 4 && !ok; ++att) {
+            trial = cur;
+            const double sc = Lt / L;
+            const double sig = (att == 0) ? 0.0 : sigs[att - 1];
+            for (int i = 0; i < trial.n; ++i) {
+                trial.x[i] *= sc;
+                trial.y[i] *= sc;
+                if (sig > 0.0) {
+                    trial.x[i] += sig * nrm(rng);
+                    trial.y[i] += sig * nrm(rng);
+                    trial.a[i] += 0.6 * sig * nrm(rng);
+                }
+            }
+            lbfgs_run(se, trial, Lt, 0.0, false, iters, mv);
+            ok = (mv <= 1e-11);
+        }
+        if (ok) {
+            double rL = normalize_and_measure(trial);
+            cur = trial;
+            L = std::min(Lt, rL);
+            step = std::min(step * 1.5, step_max);
+        } else {
+            step *= 0.5;
+        }
+    }
+}
+
+// Full relaxation of a constructed seed (e.g. a 45-degree corner-to-corner band):
+// a first shrink phase on half of the budget, then basin hopping until the budget
+// ends: blow the best state up by 0.3..2 %, shake every square (or a disc), resolve
+// overlaps at the larger side and run a new shrink phase; keep the smallest side.
+// Returns that side (1e30 when the seed cannot be made feasible); st holds the state.
+static double perturb_shrink(SpatialEval& se, State& st, int iters, double L_goal, std::mt19937_64& rng,
+                             std::chrono::steady_clock::time_point t0, double budget) {
+    State cur = st;
+    double L = normalize_and_measure(cur);
+    if (!make_feasible(se, cur, L, iters)) { st = cur; return 1e30; }
+    const double first_end = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
+                             + 0.5 * (budget - std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    shrink_phase(se, cur, L, iters, std::clamp((L - L_goal) / 25.0, 5e-4, 0.02), rng, t0, first_end);
+    State best = cur;
+    double L_best_ps = L;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::normal_distribution<double> nrm(0.0, 1.0);
+    const double eps_set[3] = {0.003, 0.008, 0.02};
+    int hops = 0, better = 0;
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget) {
+        ++hops;
+        State w = best;
+        const double eps = eps_set[rng() % 3];
+        const double sig = 0.03 + 0.12 * u01(rng);
+        double Lw = L_best_ps * (1.0 + eps);
+        const bool local = (rng() % 2) == 0;
+        const double cx = Lw * u01(rng), cy = Lw * u01(rng), r2 = std::pow(3.0 + 6.0 * u01(rng), 2);
+        for (int i = 0; i < w.n; ++i) {
+            w.x[i] *= 1.0 + eps;
+            w.y[i] *= 1.0 + eps;
+            if (local && (w.x[i] - cx) * (w.x[i] - cx) + (w.y[i] - cy) * (w.y[i] - cy) > r2) continue;
+            w.x[i] += sig * nrm(rng);
+            w.y[i] += sig * nrm(rng);
+            w.a[i] += 0.6 * sig * nrm(rng);
+        }
+        double mv = 1.0;
+        lbfgs_run(se, w, Lw, 0.0, false, iters * 2, mv);
+        if (mv > 1e-11) continue;
+        Lw = std::min(Lw, normalize_and_measure(w));
+        shrink_phase(se, w, Lw, iters, eps * L_best_ps / 6.0, rng, t0, budget);
+        if (Lw < L_best_ps - 1e-9) { best = w; L_best_ps = Lw; ++better; }
+    }
+    std::cout << "[perturb_shrink] hops=" << hops << " improving=" << better << "\n" << std::flush;
+    st = best;
+    return L_best_ps;
+}
+
 int main(int argc, char** argv) {
     if (argc < 6) {
         std::cerr << "Usage: " << argv[0]
@@ -1090,9 +1307,161 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    } else if (mode == "deep_flip") {
+        // Deep pit flip: pick a square that carries a large contact load (or sits on a
+        // seam between orientation domains), rotate it straight into a clearance peak
+        // of its angle profile (flip_peaks), re-settle its 30 nearest squares with the
+        // rest frozen, polish to feasibility, then hard-box squeeze. Basins reached at
+        // (nearly) the same side are walked with a Metropolis rule.
+        State cur;
+        if (!load_state(init_file, cur) || cur.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        double L_cur = normalize_and_measure(cur);
+        if (!make_feasible(se, cur, L_cur, base_iters * 3)) {
+            std::cerr << "deep_flip: start not feasible\n";
+            return 1;
+        }
+        L_best = std::min(L_bar, L_cur);
+        best_st = cur;
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const double drops[3] = {0.0002, 0.0008, 0.0025};
+        std::vector<double> pres;
+        std::vector<int> by_load;
+        int pres_age = 1 << 20, trials = 0, flips = 0, local_ok = 0, walks = 0, no_peak = 0;
+        while (true) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > time_budget) break;
+            ++trials;
+            if (L_cur > L_best * (1.0 + 2e-3)) { cur = best_st; L_cur = L_best; pres_age = 1 << 20; }
+            if (pres_age >= 12) {
+                pres = square_pressure(se, cur, L_cur, base_iters);
+                by_load.resize(n);
+                std::iota(by_load.begin(), by_load.end(), 0);
+                std::sort(by_load.begin(), by_load.end(), [&](int u, int v) { return pres[u] > pres[v]; });
+                pres_age = 0;
+            }
+            ++pres_age;
+            int tgt;
+            const double r = u01(rng);
+            if (r < 0.55) {                                       // heavily loaded square
+                int top = std::min(n, 40);
+                tgt = by_load[static_cast<int>(top * u01(rng) * u01(rng))];
+            } else if (r < 0.85) {                                // seam between orientations
+                std::vector<int> seam;
+                for (int i = 0; i < n; ++i) {
+                    for (int j = 0; j < n; ++j) {
+                        if (j == i) continue;
+                        double dx = cur.x[j] - cur.x[i], dy = cur.y[j] - cur.y[i];
+                        if (dx * dx + dy * dy > 1.7 * 1.7) continue;
+                        double d = std::abs(cur.a[i] - cur.a[j]);
+                        d = std::min(d, HALF_PI - d);
+                        if (d > 0.08) { seam.push_back(i); break; }
+                    }
+                }
+                tgt = seam.empty() ? static_cast<int>(rng() % n) : seam[rng() % seam.size()];
+            } else {
+                tgt = static_cast<int>(rng() % n);
+            }
+            // a rattler (no load at all) can take any angle: flipping it changes nothing
+            if (pres[tgt] <= 1e-12) tgt = by_load[static_cast<int>(std::min(n, 40) * u01(rng))];
+            std::vector<FlipPeak> peaks = flip_peaks(cur, L_cur, tgt);
+            if (peaks.empty()) { ++no_peak; continue; }
+            for (const FlipPeak& pk : peaks) {
+                elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (elapsed > time_budget) break;
+                ++flips;
+                State cand = cur;
+                cand.x[tgt] += pk.dx;
+                cand.y[tgt] += pk.dy;
+                cand.a[tgt] = pk.a;
+                // re-settle the K nearest squares (target included), the others frozen
+                const int K = std::min(n, 20 + static_cast<int>(rng() % 26));
+                std::vector<int> idx(n);
+                std::iota(idx.begin(), idx.end(), 0);
+                auto d2 = [&](int i) {
+                    double dx = cand.x[i] - cand.x[tgt], dy = cand.y[i] - cand.y[tgt];
+                    return dx * dx + dy * dy;
+                };
+                std::nth_element(idx.begin(), idx.begin() + (K - 1), idx.end(),
+                                 [&](int u, int v) { return d2(u) < d2(v); });
+                g_frozen.assign(n, 1);
+                for (int k = 0; k < K; ++k) g_frozen[idx[k]] = 0;
+                double mv = 1.0;
+                lbfgs_run(se, cand, L_cur, 0.0, false, base_iters * 4, mv);
+                g_frozen.clear();
+                if (mv > 1e-11) lbfgs_run(se, cand, L_cur, 0.0, false, base_iters * 3, mv);
+                if (mv > 1e-11) {
+                    if (mv > 0.03) continue;
+                    double L_try = L_cur * (1.0 + 1.05 * mv + 3e-9);
+                    double sc = L_try / L_cur;
+                    for (int i = 0; i < n; ++i) { cand.x[i] *= sc; cand.y[i] *= sc; }
+                    lbfgs_run(se, cand, L_try, 0.0, false, base_iters * 4, mv);
+                    if (mv > 1e-11) continue;
+                } else {
+                    ++local_ok;
+                }
+                double Lf = normalize_and_measure(cand);
+                if (Lf < L_best - 1e-9 && se.is_strictly_valid(cand, Lf)) {
+                    best_st = cand; L_best = Lf;
+                    std::cout << "[deep_flip n=" << n << " t=" << std::fixed << std::setprecision(1) << elapsed
+                              << "s] NEW L=" << std::setprecision(9) << L_best << "\n" << std::flush;
+                }
+                State sq = cand;
+                if (hard_box_squeeze(se, sq, L_best, best_st, drops[flips % 3], base_iters * 2, t0, time_budget)) {
+                    cur = best_st; L_cur = L_best; pres_age = 1 << 20;
+                    std::cout << "[deep_flip n=" << n << " t=" << std::fixed << std::setprecision(1) << elapsed
+                              << "s sq=" << tgt << "] squeezed L=" << std::setprecision(9) << L_best << "\n" << std::flush;
+                    break;
+                }
+                const double T = 2e-4 * L_cur / 30.0;
+                if (Lf <= L_cur + 1e-12 || u01(rng) < std::exp(-(Lf - L_cur) / T)) {
+                    cur = cand; L_cur = Lf; ++walks; pres_age = 1 << 20;
+                    break;
+                }
+            }
+        }
+        std::cout << "[deep_flip n=" << n << "] trials=" << trials << " flips=" << flips << " local_ok=" << local_ok
+                  << " walks=" << walks << " no_peak=" << no_peak << " best L=" << std::fixed << std::setprecision(9)
+                  << L_best << " target=" << L_bar << "\n" << std::flush;
+        improved = (L_best < L_bar - 1e-9) && se.is_strictly_valid(best_st, L_best);
+    } else if (mode == "perturb_shrink") {
+        // init_file: a loose constructed seed (e.g. band_generator.py). Perturb-and-shrink
+        // most of the budget, then kicks + hard-box squeeze from the jammed state reached.
+        State st;
+        if (!load_state(init_file, st) || st.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        double L_ps = perturb_shrink(se, st, base_iters * 3, L_bar, rng, t0, time_budget * 0.7);
+        State cur_best = st;
+        double L_cur = std::min(L_ps, normalize_and_measure(cur_best));
+        int trial = 0;
+        const double drops[4] = {0.0003, 0.001, 0.003, 0.008};
+        while (L_ps < 1e29) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > time_budget) break;
+            ++trial;
+            State cand = cur_best;
+            int kind = trial % 3;
+            if (kind == 0) apply_lns_zone(cand, L_cur, rng);
+            else if (kind == 1) apply_lkick(cand, L_cur, rng, 0.05, 0.08);
+            else apply_lkick(cand, L_cur, rng, 0.12, 0.20);
+            hard_box_squeeze(se, cand, L_cur, cur_best, drops[trial % 4], base_iters * 2, t0, time_budget);
+        }
+        std::cout << "[perturb_shrink n=" << n << "] shrink L=" << std::fixed << std::setprecision(9) << L_ps
+                  << " final L=" << L_cur << " target=" << L_bar << " kicks=" << trial << "\n" << std::flush;
+        double rL = normalize_and_measure(cur_best);
+        if (L_ps < 1e29 && rL < L_bar - 1e-9 && se.is_strictly_valid(cur_best, rL)) {
+            best_st = cur_best;
+            L_best = rL;
+            improved = true;
+        }
     } else {
         std::cerr << "Unknown mode: " << mode
-                  << " (expected shrink|quench|homotopy|homotopy_kick|repack|expand_jitter|lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
+                  << " (expected shrink|quench|homotopy|homotopy_kick|repack|expand_jitter|deep_flip|perturb_shrink|"
+                     "lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
         return 2;
     }
 

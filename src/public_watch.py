@@ -64,6 +64,11 @@ DATA_EXT = {".csv", ".json", ".npy", ".npz", ".gz", ".zip", ".txt"}
 NEVER = {".pkl", ".pickle", ".py", ".ipynb", ".joblib", ".pt", ".pth", ".so", ".dll", ".exe", ".whl", ".sh", ".bat"}
 MAX_FILE = 600 * 1024 * 1024
 HALF_PI = math.pi / 2
+# Sources cited in the competition forum that keyword search does not reach.
+EXTRA_DATASETS = ["davidwarshawsky/squares-in-squares-research-archive", "jazivxt/boxed-in",
+                  "shzgong/squares-in-squares-source-tracked-index"]
+GITHUB_REPOS = ["GeiserX/squares-in-squares", "AHFE0924/Squares-Feeder"]
+LOCAL_DIRS = ["data/raw/discussions"]
 SEARCHES = ["squares in squares", "squares-in-squares", "square packing", "squares packings",
             "unit square packing", "packings 1000", "sis packings"]
 
@@ -167,57 +172,63 @@ def dataset_files(k: str, ref: str) -> list[tuple[str, int]]:
 # ----------------------------------------------------------------------------- download
 def fetch_source(k: str, src: dict, raw: Path, state: dict, force: bool) -> tuple[Path, list[Path]]:
     key = f"{src['kind']}:{src['ref']}"
-    dest = raw / src["kind"] / src["ref"].replace("/", "__")
+    dest = (ROOT / src["ref"]) if src["kind"] == "local" else raw / src["kind"] / src["ref"].replace("/", "__")
     prev = state.get(key, {})
     if not force and prev.get("stamp") == src["stamp"] and dest.exists():
         return dest, []                                  # unchanged since last sweep
     dest.mkdir(parents=True, exist_ok=True)
-    complete = True
     if src["kind"] == "notebook":
-        ok = with_retries(lambda: run([k, "kernels", "output", src["ref"], "-p", str(dest), "-o", "-q",
-                                       "--file-pattern", r".*\.(csv|json|npy|npz|gz|zip|txt)$"], timeout=1800).returncode == 0)
-        complete = ok
-    else:
-        files = []
-        for attempt in range(5):                     # an empty listing is usually a rate limit
-            files = dataset_files(k, src["ref"])
-            if files:
-                break
-            time.sleep(4 * 2 ** attempt)
-        complete = bool(files)
-        for name, size in files:
-            ext = Path(name).suffix.lower()
-            if ext in NEVER or ext not in DATA_EXT or size > MAX_FILE:
-                continue
-            target = dest / name
-            if target.exists() and (target.stat().st_size == size or size == 0) and not force:
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-
-            def one():
-                # the CLI recreates the file's sub-folders under -p: give it the dataset root
-                run([k, "datasets", "download", "-d", src["ref"], "-f", name, "-p", str(dest), "-o", "-q"], timeout=1800)
-                z = target.parent / (Path(name).name + ".zip")
-                if z.exists():                       # the CLI zips some single-file downloads
-                    try:
-                        with zipfile.ZipFile(z) as zf:
-                            zf.extractall(target.parent)
-                        z.unlink()
-                    except zipfile.BadZipFile:
-                        return False
-                return target.exists() and target.stat().st_size > 0
-
-            if not with_retries(one):
-                complete = False
-                log(f"[MISS] {src['ref']}: {name} (sera retente au prochain passage)")
+        cmd = [k, "kernels", "output", src["ref"], "-p", str(dest), "-o", "-q",
+               "--file-pattern", r".*\.(csv|json|npy|npz|gz|zip|txt)$"]
+    elif src["kind"] == "dataset":
+        # one zipped download per dataset: a handful of API calls instead of two per file
+        cmd = [k, "datasets", "download", "-d", src["ref"], "-p", str(dest), "-o", "-q", "--unzip"]
+    elif src["kind"] == "github":
+        url = f"https://github.com/{src['ref']}.git"
+        if (dest / ".git").exists():
+            cmd = ["git", "-C", str(dest), "pull", "--ff-only", "-q"]
+        else:
+            shutil.rmtree(dest, ignore_errors=True)
+            cmd = ["git", "clone", "--depth", "1", "-q", url, str(dest)]
+    else:                                            # local folder: nothing to fetch
+        state[key] = {"stamp": src["stamp"], "fetched": dt.datetime.now().isoformat()}
+        return dest, [p for p in dest.rglob("*") if p.is_file()]
+    complete = kaggle_call(cmd) if src["kind"] != "github" else run(cmd, timeout=3600).returncode == 0
+    for p in dest.rglob("*"):                       # binaries are never needed (never executed either)
+        if p.is_file() and p.suffix.lower() in {".exe", ".dll", ".so", ".whl", ".dylib"}:
+            p.unlink(missing_ok=True)
+    complete = complete and any(p.is_file() for p in dest.rglob("*"))
     if complete:                                     # only a fully fetched source is skipped next time
         state[key] = {"stamp": src["stamp"], "fetched": dt.datetime.now().isoformat()}
+    else:
+        log(f"[MISS] {src['kind']} {src['ref']} (sera retente au prochain passage)")
     changed = [p for p in dest.rglob("*") if p.is_file()]
     return dest, changed
 
 
+RATE_LOCK = None
+
+
+def kaggle_call(cmd, tries: int = 6) -> bool:
+    """Run a Kaggle CLI call; the CLI exits 0 even on HTTP 429, so read its output and
+    back off for minutes (the quota refills slowly)."""
+    for attempt in range(tries):
+        try:
+            p = run(cmd, timeout=3600)
+        except subprocess.TimeoutExpired:
+            continue
+        out = (p.stdout or "") + (p.stderr or "")
+        if "429" in out or "Too Many Requests" in out or "rate limited" in out:
+            wait = 60 * (attempt + 1)
+            log(f"   [429 ] limite Kaggle, attente {wait} s")
+            time.sleep(wait)
+            continue
+        return p.returncode == 0 and "error" not in out.lower()[:200]
+    return False
+
+
 def with_retries(fn, tries: int = 6) -> bool:
-    """Retry a Kaggle call with exponential backoff (HTTP 429 rate limits are common)."""
+    """Retry with exponential backoff."""
     for attempt in range(tries):
         try:
             if fn():
@@ -393,6 +404,7 @@ def main() -> int:
     ap.add_argument("--raw-dir", type=Path, default=ROOT / "data" / "raw" / "public_watch")
     ap.add_argument("--no-notebooks", action="store_true")
     ap.add_argument("--no-datasets", action="store_true")
+    ap.add_argument("--no-github", action="store_true")
     ap.add_argument("--force", action="store_true", help="re-download even unchanged sources")
     ap.add_argument("--rescan", action="store_true", help="re-extract every downloaded file")
     ap.add_argument("--downloads", type=int, default=2, help="parallel downloads (Kaggle rate-limits beyond ~2)")
@@ -417,8 +429,20 @@ def main() -> int:
         sources += nb
     if not args.no_datasets:
         ds = list_datasets(k)
+        known = {d["ref"] for d in ds}
+        ds += [{"kind": "dataset", "ref": r, "stamp": ""} for r in EXTRA_DATASETS if r not in known]
         log(f"[DISC] {len(ds)} datasets publics lies a la competition")
         sources += ds
+    if not args.no_github:
+        for repo in GITHUB_REPOS:
+            head = run(["git", "ls-remote", f"https://github.com/{repo}.git", "HEAD"], timeout=120).stdout.split()
+            sources.append({"kind": "github", "ref": repo, "stamp": head[0] if head else ""})
+        log(f"[DISC] {len(GITHUB_REPOS)} depots GitHub cites sur le forum")
+    for d in LOCAL_DIRS:
+        p = ROOT / d
+        if p.is_dir():
+            sig = str(sum(f.stat().st_mtime_ns for f in p.rglob("*") if f.is_file()))
+            sources.append({"kind": "local", "ref": d, "stamp": sig})
 
     # 1. incremental downloads
     fetched = {}
@@ -444,7 +468,7 @@ def main() -> int:
             if not p.is_file() or p.suffix.lower() in NEVER or p.suffix.lower() not in DATA_EXT:
                 continue
             sig = f"{p.stat().st_size}:{int(p.stat().st_mtime)}"
-            rel = str(p.relative_to(args.raw_dir))
+            rel = str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p)
             if seen.get(rel) == sig:
                 continue
             seen[rel] = sig
