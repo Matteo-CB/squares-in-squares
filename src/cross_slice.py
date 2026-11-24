@@ -209,6 +209,8 @@ def main() -> int:
     ap.add_argument("--donor-max-gap", type=float, default=1.0, help="only use donors with frontier gap <= val")
     ap.add_argument("--cascade", action="store_true", help="run follow-up step from newly won targets")
     ap.add_argument("--top-public", action="store_true")
+    ap.add_argument("--save-near-dir", type=Path, default=None, help="save non-winning near-miss layouts")
+    ap.add_argument("--near-margin", type=float, default=0.015, help="side margin above incumbent for --save-near-dir")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -339,6 +341,11 @@ def main() -> int:
                     L_now[tgt] = min(cur_inc, newL)
                     g = puzzle_score(tgt, cur_inc) - puzzle_score(tgt, newL)
                     return ("win", tgt, src, direction, cur_inc, newL, g, tag, pol)
+            if args.save_near_dir is not None and Lp < cur_inc + args.near_margin:
+                args.save_near_dir.mkdir(parents=True, exist_ok=True)
+                out_p = args.save_near_dir / f"n_{tgt:04d}_from{src}_{direction}.txt"
+                if not out_p.exists():
+                    write_state_file(out_p, pol)
         return ("near", tgt, src, direction, inc, Lp, 0.0, tag, None) if Lp < inc + 0.001 else None
 
     wins, total_gain, done = 0, 0.0, 0
