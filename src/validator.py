@@ -40,6 +40,13 @@ BBOX_PAD = 1e-7
 SAT_BORDERLINE = 1e-8
 
 
+def _exact_in_text(v: float) -> bool:
+    """True when repr(v), the text written to the CSV, is exactly the binary value v
+    (dyadic decimals such as 3.5 or 0.25), so any CSV parser reads v back exactly."""
+    from decimal import Decimal
+    return Decimal(repr(v)) == Decimal(v)
+
+
 @dataclass
 class PuzzleValidationResult:
     n: int
@@ -230,6 +237,7 @@ def _certify_interval_ladder(xi, yi, ai, xj, yj, aj, side) -> bool:
 
 
 from fractions import Fraction
+UPRIGHT_CONTACT_MARGIN = Fraction(22, 10 ** 12)   # 2.2e-11, same rule as rotated pairs
 
 
 def _find_candidate_pairs(arr: np.ndarray, pad: float = BBOX_PAD) -> Tuple[np.ndarray, np.ndarray]:
@@ -430,6 +438,20 @@ def validate_puzzle(
                     n, False, bl, bl_score, float(gaps[k]),
                     f"Exact axis-aligned overlap between squares {i} and {j}: gap={float(gaps[k]):.3e}"
                 )
+            # Kaggle reads the CSV text: a (near-)zero gap between upright squares is only
+            # safe when both coordinates on the separating axis are written exactly by their
+            # repr (dyadic values such as 3.5). Otherwise the decimal values differ from the
+            # binary ones and the parser may land one ulp inside: Kaggle rejects such a
+            # contact ("overlap undecidable"); 68 window recompositions were lost this way.
+            sep_x, sep_y = dx_exact - 1, dy_exact - 1
+            if max(sep_x, sep_y) < UPRIGHT_CONTACT_MARGIN:
+                c = 0 if sep_x >= sep_y else 1
+                if not (_exact_in_text(float(arr[i, c])) and _exact_in_text(float(arr[j, c]))):
+                    return PuzzleValidationResult(
+                        n, False, bl, bl_score, float(gaps[k]),
+                        f"Upright contact at non-exact decimal coordinates between squares {i} and {j} "
+                        f"(gap {float(max(sep_x, sep_y)):.3e} < {float(UPRIGHT_CONTACT_MARGIN):.1e}): undecidable for Kaggle"
+                    )
         else:
             if not _sat_pair_certified_interval(xi, yi, ai, xj, yj, aj, side=1.0):
                 return PuzzleValidationResult(

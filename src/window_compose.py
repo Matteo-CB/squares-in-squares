@@ -333,7 +333,7 @@ def main() -> int:
                 continue
             src = f"own solutions, window composition {tag}"
             if coll >= -1e-12 and L < L_now[n] - 1e-9:
-                for scale in (0.0, 2e-9, 5e-9):
+                for scale in (2e-9, 5e-9):          # never 0: compositions hold exact contacts
                     ok, newL, msg = save_atomic_json(args.solutions_dir, n, arr, method="window_compose",
                                                      safety_scale=scale, source=src)
                     if ok:
@@ -343,7 +343,7 @@ def main() -> int:
             if coll > -0.03:
                 out = run_repair(args.opt_bin, n, L_now[n], arr, args.repair_time)
                 if out is not None and len(out) == n:
-                    for scale in (0.0, 2e-9):
+                    for scale in (2e-9, 5e-9):
                         ok, newL, msg = save_atomic_json(args.solutions_dir, n, out, method="window_compose_repair",
                                                          safety_scale=scale, source=src + " (relaxed)")
                         if ok:
