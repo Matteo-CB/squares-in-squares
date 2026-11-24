@@ -60,17 +60,46 @@ from merger import merge_solutions, save_atomic_json  # noqa: E402
 from validator import baseline_L, puzzle_score  # noqa: E402
 
 COMP = "squares-in-squares"
-DATA_EXT = {".csv", ".json", ".npy", ".npz", ".gz", ".zip", ".txt"}
+DATA_EXT = {".csv", ".json", ".npy", ".npz", ".gz", ".zip", ".txt", ".tsv", ".jsonl"}
 NEVER = {".pkl", ".pickle", ".py", ".ipynb", ".joblib", ".pt", ".pth", ".so", ".dll", ".exe", ".whl", ".sh", ".bat"}
 MAX_FILE = 600 * 1024 * 1024
 HALF_PI = math.pi / 2
 # Sources cited in the competition forum that keyword search does not reach.
-EXTRA_DATASETS = ["davidwarshawsky/squares-in-squares-research-archive", "jazivxt/boxed-in",
-                  "shzgong/squares-in-squares-source-tracked-index"]
-GITHUB_REPOS = ["GeiserX/squares-in-squares", "AHFE0924/Squares-Feeder"]
+EXTRA_DATASETS = [
+    "davidwarshawsky/squares-in-squares-research-archive",
+    "jazivxt/boxed-in",
+    "shzgong/squares-in-squares-source-tracked-index",
+    "chhailn/sis-apex-seed",
+    "lomnafsk/sis-ga-payload",
+    "leeyoung9527/sis-public-dp-donors-20261113",
+    "aayushmapradhan/sis-scripts",
+    "jonathan1506/joegun-squares-packings",
+    "asteriospanoras/squares-in-squares-best",
+    "samanyu1808/sis-final-packings",
+    "mdmuqtadirfuad/sis-certified-portfolio",
+    "prvsiyan/squares-verified-best-of-1105",
+    "evgendvorkin/squares-in-squares-dataset-v1",
+    "alexchilton/squares-in-squares-starter-kit",
+    "rosswade/growing-packings-code-and-data",
+    "goodpjw2008/squares-in-squares-union-register-packings",
+]
+GITHUB_REPOS = [
+    "GeiserX/squares-in-squares",
+    "AHFE0924/Squares-Feeder",
+    "jlevy/squares",
+    "evand/square-packing",
+    "dostashev/square-packing",
+    "Davidebyzero/packing_squares_in_squares__tools",
+    "RobertoOno/squares-in-square",
+    "forloopcodes/least-space-squares",
+    "Samanyu-dev/squares_in_squares",
+    "franciscouzo/square-packing",
+    "JonathanGun/square-packing-upper-bounds",
+]
 LOCAL_DIRS = ["data/raw/discussions"]
 SEARCHES = ["squares in squares", "squares-in-squares", "square packing", "squares packings",
             "unit square packing", "packings 1000", "sis packings"]
+UPDATED_SEARCHES = ["squares in squares", "squares-in-squares", "square packing", "sis"]
 
 
 def log(msg: str) -> None:
@@ -134,16 +163,23 @@ def list_notebooks(k: str) -> list[dict]:
 
 def list_datasets(k: str) -> list[dict]:
     out, seen = [], set()
-    for q in SEARCHES:
+    queries = [(q, None) for q in SEARCHES] + [(q, "updated") for q in UPDATED_SEARCHES]
+    for q, sort_by in queries:
         for page in range(1, 4):
-            p = run([k, "datasets", "list", "-s", q, "--csv", "--page", str(page)], timeout=300)
+            cmd = [k, "datasets", "list", "-s", q, "--csv", "--page", str(page)]
+            if sort_by:
+                cmd += ["--sort-by", sort_by]
+            p = run(cmd, timeout=300)
             rows = list(csv.DictReader(io.StringIO(p.stdout)))
             for r in rows:
                 ref = (r.get("ref") or "").strip()
                 title = (r.get("title") or "").lower()
+                hay = ref.lower() + " " + title
                 if "/" not in ref or ref in seen:
                     continue
-                if not re.search(r"square|packing|sis\b", ref.lower() + " " + title):
+                if re.search(r"siseases|sistem|sisal|sisarasa", hay):
+                    continue
+                if not re.search(r"square|packing|boxed|sis\b", hay):
                     continue
                 seen.add(ref)
                 out.append({"kind": "dataset", "ref": ref, "stamp": r.get("lastUpdated", ""),
@@ -186,7 +222,7 @@ def fetch_source(k: str, src: dict, raw: Path, state: dict, force: bool) -> tupl
     dest.mkdir(parents=True, exist_ok=True)
     if src["kind"] == "notebook":
         cmd = [k, "kernels", "output", src["ref"], "-p", str(dest), "-o", "-q",
-               "--file-pattern", r".*\.(csv|json|npy|npz|gz|zip|txt)$"]
+               "--file-pattern", r".*\.(csv|json|npy|npz|gz|zip|txt|tsv|jsonl)$"]
     elif src["kind"] == "dataset":
         # one zipped download per dataset: a handful of API calls instead of two per file
         cmd = [k, "datasets", "download", "-d", src["ref"], "-p", str(dest), "-o", "-q", "--unzip"]
@@ -250,8 +286,41 @@ def with_retries(fn, tries: int = 6) -> bool:
 NUM = (int, float)
 
 
+def _corners_to_triple(corners):
+    if not isinstance(corners, (list, tuple)) or len(corners) != 4:
+        return None
+    xs, ys = [], []
+    for pt in corners:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            return None
+        if not (isinstance(pt[0], NUM) and isinstance(pt[1], NUM)):
+            return None
+        xs.append(float(pt[0]))
+        ys.append(float(pt[1]))
+    cx = 0.25 * sum(xs)
+    cy = 0.25 * sum(ys)
+    ang = math.atan2(ys[1] - ys[0], xs[1] - xs[0])
+    return [cx, cy, ang]
+
+
 def _triples(obj):
     """obj looks like a layout? -> (m, 3) float array or None."""
+    if isinstance(obj, dict):
+        keys = {kk.lower(): kk for kk in obj}
+        kc = keys.get("centers") or keys.get("positions")
+        ka = keys.get("angles") or keys.get("thetas") or keys.get("rotations")
+        if kc and ka and isinstance(obj[kc], list) and isinstance(obj[ka], list):
+            cs, ans = obj[kc], obj[ka]
+            if 2 <= len(cs) <= 1000 and len(cs) == len(ans):
+                try:
+                    arr = np.asarray([[float(c[0]), float(c[1]), float(a)] for c, a in zip(cs, ans)], dtype=np.float64)
+                    return arr
+                except (TypeError, ValueError, IndexError):
+                    pass
+        if isinstance(obj.get("squares"), list):
+            arr = _triples(obj["squares"])
+            if arr is not None:
+                return arr
     if isinstance(obj, list) and 2 <= len(obj) <= 1000:
         first = obj[0]
         if isinstance(first, (list, tuple)) and len(first) >= 3 and all(isinstance(v, NUM) for v in first[:3]):
@@ -260,8 +329,29 @@ def _triples(obj):
                 return arr
             except (TypeError, ValueError, IndexError):
                 return None
+        if isinstance(first, (list, tuple)) and len(first) == 4 and all(isinstance(pt, (list, tuple)) and len(pt) >= 2 for pt in first):
+            rows = []
+            for item in obj:
+                tr = _corners_to_triple(item)
+                if tr is None:
+                    rows = []
+                    break
+                rows.append(tr)
+            if rows:
+                return np.asarray(rows, dtype=np.float64)
         if isinstance(first, dict):
             keys = {kk.lower(): kk for kk in first}
+            if "corners" in keys:
+                rows = []
+                kc = keys["corners"]
+                for r in obj:
+                    tr = _corners_to_triple(r.get(kc) if isinstance(r, dict) else None)
+                    if tr is None:
+                        rows = []
+                        break
+                    rows.append(tr)
+                if rows:
+                    return np.asarray(rows, dtype=np.float64)
             kx, ky = keys.get("x") or keys.get("cx"), keys.get("y") or keys.get("cy")
             ka = keys.get("angle") or keys.get("theta") or keys.get("a") or keys.get("rot") or keys.get("deg") or keys.get("angle_deg")
             if kx and ky and ka:
@@ -271,6 +361,24 @@ def _triples(obj):
                         arr[:, 2] = np.deg2rad(arr[:, 2])
                     return arr
                 except (TypeError, ValueError, KeyError):
+                    return None
+            # Nested center: [x, y] or {"x": ..., "y": ...} + angle/theta
+            kcen = keys.get("center") or keys.get("pos") or keys.get("xy")
+            if kcen and ka:
+                try:
+                    rows = []
+                    for r in obj:
+                        c = r[kcen]
+                        if isinstance(c, dict):
+                            x, y = float(c["x"]), float(c["y"])
+                        else:
+                            x, y = float(c[0]), float(c[1])
+                        rows.append([x, y, float(r[ka])])
+                    arr = np.asarray(rows, dtype=np.float64)
+                    if "deg" in ka.lower():
+                        arr[:, 2] = np.deg2rad(arr[:, 2])
+                    return arr
+                except (TypeError, ValueError, KeyError, IndexError):
                     return None
     return None
 
@@ -291,8 +399,12 @@ def walk_json(obj, out: list, depth: int = 0):
                 walk_json(v, out, depth + 1)
 
 
-def layouts_from_csv_text(text: str) -> list[np.ndarray]:
-    rdr = csv.reader(io.StringIO(text))
+def layouts_from_csv_text(text: str, delimiter: str | None = None) -> list[np.ndarray]:
+    first_nl = text.find("\n")
+    first_line = text[:first_nl] if first_nl != -1 else text
+    if delimiter is None:
+        delimiter = "\t" if "\t" in first_line and "," not in first_line else ","
+    rdr = csv.reader(io.StringIO(text), delimiter=delimiter)
     try:
         header = [h.strip().lower() for h in next(rdr)]
     except StopIteration:
@@ -331,14 +443,14 @@ def layouts_from_csv_text(text: str) -> list[np.ndarray]:
             arr = np.asarray(rows, dtype=np.float64)
             out.extend(arr[i:i + n] for i in range(0, len(rows), n))
     if not out and key_cols:                               # variant columns are per-square data
-        return layouts_from_csv_text(_drop_cols(text, key_cols))
+        return layouts_from_csv_text(_drop_cols(text, key_cols, delimiter=delimiter), delimiter=delimiter)
     return out
 
 
-def _drop_cols(text: str, cols: list[int]) -> str:
+def _drop_cols(text: str, cols: list[int], delimiter: str = ",") -> str:
     buf = io.StringIO()
-    w = csv.writer(buf)
-    for row in csv.reader(io.StringIO(text)):
+    w = csv.writer(buf, delimiter=delimiter)
+    for row in csv.reader(io.StringIO(text), delimiter=delimiter):
         w.writerow([v for i, v in enumerate(row) if i not in cols])
     return buf.getvalue()
 
@@ -359,15 +471,53 @@ def layouts_from_bytes(name: str, data: bytes, depth: int = 0) -> list[np.ndarra
             return out
         if ext in (".npy", ".npz"):
             obj = np.load(io.BytesIO(data), allow_pickle=False)
-            arrays = [obj[f] for f in obj.files] if hasattr(obj, "files") else [obj]
+            by_key = {}
+            arrays = []
+            if hasattr(obj, "files"):
+                for f in obj.files:
+                    try:
+                        a = obj[f]
+                    except ValueError:
+                        continue
+                    by_key[f] = a
+                    arrays.append(a)
+                obj.close()
+            else:
+                arrays = [obj]
             out = []
+            poses = by_key.get("poses")
+            lengths = by_key.get("lengths")
+            if (isinstance(poses, np.ndarray) and isinstance(lengths, np.ndarray)
+                    and poses.ndim == 2 and poses.shape[1] >= 3
+                    and lengths.ndim == 1 and len(lengths) > 0
+                    and np.all(lengths > 0) and int(lengths.sum()) == poses.shape[0]):
+                splits = np.cumsum(lengths[:-1], dtype=np.int64)
+                for chunk in np.split(poses[:, :3], splits):
+                    if 2 <= len(chunk) <= 1000:
+                        out.append(np.asarray(chunk, dtype=np.float64))
             for a in arrays:
+                if not isinstance(a, np.ndarray) or not np.issubdtype(a.dtype, np.number):
+                    continue
                 if a.ndim == 2 and a.shape[1] >= 3 and 2 <= a.shape[0] <= 1000:
                     out.append(np.asarray(a[:, :3], dtype=np.float64))
-                elif a.ndim == 3 and a.shape[2] >= 3:
+                elif a.ndim == 2 and a.shape[0] == 3 and 4 <= a.shape[1] <= 1000:
+                    out.append(np.asarray(a.T, dtype=np.float64))
+                elif a.ndim == 3 and a.shape[2] >= 3 and 2 <= a.shape[1] <= 1000:
                     out.extend(np.asarray(a[i, :, :3], dtype=np.float64) for i in range(a.shape[0]))
             return out
         text = data.decode("utf-8", errors="replace")
+        if ext == ".jsonl":
+            out = []
+            for ln in text.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                walk_json(obj, out)
+            return out
         if ext == ".json" or text.lstrip()[:1] in "[{":
             try:
                 obj = json.loads(text)
@@ -383,7 +533,7 @@ def layouts_from_bytes(name: str, data: bytes, depth: int = 0) -> list[np.ndarra
                 if not out:
                     walk_json(obj, out)
                 return out
-        if ext in (".csv", ".txt"):
+        if ext in (".csv", ".txt", ".tsv"):
             return layouts_from_csv_text(text)
     except (OSError, ValueError, zipfile.BadZipFile, EOFError, KeyError) as e:
         log(f"   [skip] {name}: {e}")

@@ -36,6 +36,7 @@ from analytical_generators import propagate_closures_on_dir  # noqa: E402
 from goal_campaign import write_state_file  # noqa: E402
 from merger import save_atomic_json  # noqa: E402
 from public_watch import DATA_EXT, NEVER, interpretations, layouts_from_bytes, raw_side, stored_L  # noqa: E402
+from slp_polish import min_gap, near_pairs, repair_and_polish, shift_to_origin  # noqa: E402
 from validator import puzzle_score  # noqa: E402
 
 PUBLIC_DIRS = ["data/raw/public_watch/notebook", "data/raw/public_watch/dataset", "data/raw/public_watch/github",
@@ -104,10 +105,22 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--time", type=float, default=30.0, help="seconds per repair attempt")
     ap.add_argument("--keep", type=int, default=3, help="raw candidates kept per puzzle")
+    ap.add_argument("--slp", action="store_true", help="try Wide-TR SLP elastic repair before/after C++ repair")
+    ap.add_argument("--slp-only", action="store_true", help="only run Wide-TR SLP repair (skip C++ super_optimizer)")
     args = ap.parse_args()
     t0 = time.time()
     L_now = stored_L(args.solutions_dir)
     best = scan(L_now, args.keep)
+
+    def _try_save(n: int, arr: np.ndarray, how: str, src: str):
+        for scale in (0.0, 2e-9, 5e-9):
+            ok, newL, msg = save_atomic_json(args.solutions_dir, n, arr, method="public_repair",
+                                             safety_scale=scale, source=src)
+            if ok:
+                return True, newL
+            if "Rejected" not in msg:
+                break
+        return False, L_now[n]
 
     def work(n):
         old = L_now[n]
@@ -120,14 +133,29 @@ def main() -> int:
                     return n, old, newL, "as is", rel
                 if "Rejected" not in msg:
                     break
+            if args.slp or args.slp_only:
+                arr_s, _ = shift_to_origin(arr)
+                g_raw = min_gap(arr_s, near_pairs(arr_s, 0.35))
+                if g_raw > -0.025 and Lr < old - 1e-6:
+                    slp_sq, slp_L, slp_ok = repair_and_polish(arr_s, target_L=old, max_overlap=0.025, iters=100)
+                    if slp_ok and slp_L < old - 1e-9:
+                        saved, newL = _try_save(n, slp_sq, "slp_repaired", f"{src} (repaired via Wide-TR SLP)")
+                        if saved:
+                            return n, old, newL, "slp_repaired", rel
+            if args.slp_only:
+                continue
             out = repair_one(args.opt_bin, n, old, arr, args.time)
             if out is None or len(out) != n:
                 continue
-            for scale in (0.0, 2e-9):
-                ok, newL, msg = save_atomic_json(args.solutions_dir, n, out, method="public_repair", safety_scale=scale,
-                                                 source=f"{src} (overlaps removed by local relaxation, then squeezed)")
-                if ok:
-                    return n, old, newL, "repaired", rel
+            if args.slp:
+                out_slp, L_slp, ok_slp = repair_and_polish(out, target_L=old, max_overlap=0.025, iters=60)
+                if ok_slp and L_slp < old - 1e-9:
+                    saved, newL = _try_save(n, out_slp, "repaired+slp", f"{src} (overlaps removed, then SLP)")
+                    if saved:
+                        return n, old, newL, "repaired+slp", rel
+            saved, newL = _try_save(n, out, "repaired", f"{src} (overlaps removed by local relaxation, then squeezed)")
+            if saved:
+                return n, old, newL, "repaired", rel
         return n, old, old, "-", ""
 
     gain, wins = 0.0, 0
