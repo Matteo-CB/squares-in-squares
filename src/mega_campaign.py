@@ -24,6 +24,14 @@ Strategies (all certified through merger.save_atomic_json, strict and monotone):
                           re-settle its ~30 nearest squares, polish, hard-box squeeze
   band                    corner-to-corner 45-degree band seed (band_generator.py, width and
                           offset searched per n) relaxed by perturb-and-shrink, then kicks
+  pool                    continue a promising structure kept from an earlier band / compose /
+                          pool job (jammed state within 0.4 % of the record, best 3 per n in
+                          build/mega/pool) with perturb-and-shrink hops or the soft-box island
+                          GA, so long constructions accumulate search time
+  compose                 fresh near-bar start from the fault-line gadget seed bank
+                          (fault_dp.py --seed-bank, refreshed every few hours: collision-free
+                          chains of gadgets cropped from the library, at most 0.004 above the
+                          record), relaxed by perturb-and-shrink; non-winning ends go to the pool
 Maintenance (background thread): downward/upward closures after wins, deep strip cut,
 hourly merge + strict CSV validation, public notebook refresh every few hours,
 optional Kaggle submission and Google Drive (desktop mount) sync.
@@ -64,13 +72,15 @@ from merger import make_grid_solution, merge_solutions, save_atomic_json  # noqa
 from validator import baseline_L, puzzle_score  # noqa: E402
 
 STRATEGIES = ["lkick", "lns", "pit", "insert", "drop", "vacancy", "generator", "slack_insert", "expand",
-              "deepflip", "band"]
+              "deepflip", "band", "pool", "compose"]
 MODE_OF = {"lkick": "lkick", "lns": "lns_zone", "pit": "pit_flip", "insert": "insert_relax",
            "drop": "drop_squeeze", "vacancy": "homotopy_kick", "generator": "homotopy_kick",
            "slack_insert": "repack", "expand": "expand_jitter", "deepflip": "deep_flip",
-           "band": "perturb_shrink"}
+           "band": "perturb_shrink", "pool": "perturb_shrink", "compose": "perturb_shrink"}
 # constructions from scratch get a longer budget (the bandit measures gain per second)
-TIME_MULT = {"band": 2.0}
+TIME_MULT = {"band": 2.0, "pool": 2.0, "compose": 2.0}
+POOL_MARGIN = 0.004       # keep a non-winning final state when L < L_record * (1 + POOL_MARGIN)
+POOL_KEEP = 3
 
 STOP = threading.Event()
 LOG_LOCK = threading.Lock()
@@ -189,9 +199,56 @@ class Bandit:
             self.path.write_text(json.dumps(self.stats, indent=1), encoding="utf-8")
 
 
+# ----------------------------------------------------------------------------- pool
+class Pool:
+    """Promising jammed structures that do not beat the record yet, best POOL_KEEP per n
+    (files n_XXXX_<L>_<tag>.txt in the super_optimizer state format)."""
+
+    def __init__(self, d: Path):
+        self.d = d
+        d.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+
+    def entries(self, n: int | None = None) -> list[tuple[int, float, Path]]:
+        pat = f"n_{n:04d}_*.txt" if n is not None else "n_*.txt"
+        out = []
+        for f in self.d.glob(pat):
+            try:
+                parts = f.stem.split("_")
+                out.append((int(parts[1]), float(parts[2]), f))
+            except (IndexError, ValueError):
+                continue
+        return out
+
+    def add(self, n: int, arr: np.ndarray, L: float, L_rec: float, rng: random.Random) -> bool:
+        if not (L < L_rec * (1.0 + POOL_MARGIN)):
+            return False
+        with self.lock:
+            cur = sorted(self.entries(n), key=lambda t: t[1])
+            if any(abs(L - q[1]) < 1e-9 for q in cur):
+                return False
+            if len(cur) >= POOL_KEEP and L >= cur[-1][1]:
+                return False
+            f = self.d / f"n_{n:04d}_{L:.9f}_{rng.randrange(1 << 30):08x}.txt"
+            write_state_file(f, arr)
+            for _, _, old in sorted(cur + [(n, L, f)], key=lambda t: t[1])[POOL_KEEP:]:
+                old.unlink(missing_ok=True)
+            return True
+
+    def pick(self, L_map: dict, rng: random.Random):
+        ents = [(n, L, f) for n, L, f in self.entries() if L > L_map[n][0] - 1e-12]
+        for n, L, f in self.entries():
+            if L <= L_map[n][0] - 1e-12:       # stale: the record moved below it
+                f.unlink(missing_ok=True)
+        if not ents:
+            return None
+        w = [1.0 / (1e-4 + (L - L_map[n][0]) / L_map[n][0]) for n, L, _ in ents]
+        return rng.choices(ents, weights=w, k=1)[0]
+
+
 # ----------------------------------------------------------------------------- jobs
 def run_binary(opt_bin: Path, mode: str, n: int, L_bar: float, arr: np.ndarray, seed: int, t: float,
-               movable=None):
+               movable=None, final: list | None = None):
     with tempfile.TemporaryDirectory() as td:
         init_f, out_f = Path(td) / "init.txt", Path(td) / "out.txt"
         if movable is None:
@@ -206,6 +263,11 @@ def run_binary(opt_bin: Path, mode: str, n: int, L_bar: float, arr: np.ndarray, 
                            capture_output=True, text=True, timeout=t * 3 + 120)
         except subprocess.TimeoutExpired:
             return None
+        fin = Path(str(out_f) + ".final")
+        if final is not None and fin.exists():          # final jammed state (pool candidates)
+            lines = fin.read_text(encoding="utf-8").strip().splitlines()
+            final.append((float(lines[0].split()[1]),
+                          np.asarray([list(map(float, ln.split())) for ln in lines[1:]], dtype=np.float64)))
         if not out_f.exists():
             return None
         lines = out_f.read_text(encoding="utf-8").strip().splitlines()
@@ -308,6 +370,9 @@ class Campaign:
         self.submits_today = []
         self.cache = LCache(args.solutions_dir)
         self.out_dir = self.mega / "submissions"
+        self.pool = Pool(self.mega / "pool")
+        self.bank = self.mega / "compose_seeds"
+        self.last_bank = 0.0 if not any(self.bank.glob("n_*.txt")) else time.time()
 
     # --- targets: probability ~ gap to the per-puzzle frontier (plus exploration)
     def pick_target(self, L_map: dict) -> int:
@@ -326,12 +391,32 @@ class Campaign:
         t0 = time.time()
         gain, msg = 0.0, ""
         try:
-            spec = build_job(strategy, n, L_map, self.args, random.Random(seed))
+            rng = random.Random(seed)
+            if strategy == "pool":
+                pk = self.pool.pick(L_map, rng)
+                if pk is None:
+                    return strategy, n, 0.0, time.time() - t0, "n/a"
+                n, _, f = pk
+                mode = "island" if rng.random() < 0.3 else "perturb_shrink"
+                spec = (mode, n, L_map[n][0], np.loadtxt(f, skiprows=1, ndmin=2), None)
+            elif strategy == "compose":
+                seeds = sorted(self.bank.glob("n_*.txt"))
+                seeds = [f for f in seeds if float(f.stem.split("_")[-1]) > L_map[int(f.name[2:6])][0] + 1e-9]
+                if not seeds:
+                    return strategy, n, 0.0, time.time() - t0, "n/a"
+                f = rng.choice(seeds)
+                n = int(f.name[2:6])
+                spec = ("perturb_shrink", n, L_map[n][0], np.loadtxt(f, ndmin=2, skiprows=1), None)
+            else:
+                spec = build_job(strategy, n, L_map, self.args, rng)
             if spec is None:
                 return strategy, n, 0.0, time.time() - t0, "n/a"
             mode, n_t, L_bar, arr, movable = spec
             t_job = self.args.job_time * TIME_MULT.get(strategy, 1.0)
-            out = run_binary(self.args.opt_bin, mode, n_t, L_bar, arr, seed, t_job, movable)
+            final: list = []
+            out = run_binary(self.args.opt_bin, mode, n_t, L_bar, arr, seed, t_job, movable, final)
+            if out is None and final and self.pool.add(n_t, final[0][1], final[0][0], L_bar, rng):
+                msg = f"pool {final[0][0]:.6f} (record {L_bar:.6f})"
             if out is not None and len(out) == n_t:
                 old = self.cache.get()[n_t][0]
                 ok, newL, msg = save_atomic_json(self.args.solutions_dir, n_t, out, method=f"mega_{strategy}", safety_scale=0.0)
@@ -358,6 +443,9 @@ class Campaign:
                         if c:
                             self.wins_since_merge += c
                             self.log(f"[CLOS] fermetures: +{c} puzzles")
+                if time.time() - self.last_bank > 4 * 3600:
+                    self.last_bank = time.time()
+                    self.refresh_bank()
                 if self.args.stripcut_every > 0 and time.time() - self.last_stripcut > self.args.stripcut_every * 3600:
                     self.last_stripcut = time.time()
                     self.run_stripcut()
@@ -369,6 +457,24 @@ class Campaign:
                     self.merge()
             except Exception:
                 self.log(f"[ERR ] maintenance: {traceback.format_exc(limit=3)}")
+
+    def refresh_bank(self):
+        """Re-crop the library: direct fault-line gadget chains (certified wins), then
+        rebuild the near-bar seed bank (strategy compose)."""
+        with self.maint_lock:
+            d = subprocess.run([sys.executable, "-E", str(SRC / "fault_dp.py"), "--workers", "4",
+                                "--solutions-dir", str(self.args.solutions_dir)],
+                               capture_output=True, text=True, cwd=str(SRC))
+        wins = len(re.findall(r"^\[WIN \]", d.stdout, re.M))
+        if wins:
+            self.wins_since_merge += wins
+            self.pending_closure = True
+        self.log(f"[FDP ] chaines de gadgets: {wins} gains")
+        p = subprocess.run([sys.executable, "-E", str(SRC / "fault_dp.py"), "--workers", "4", "--seed-bank",
+                            str(self.bank), "--solutions-dir", str(self.args.solutions_dir)],
+                           capture_output=True, text=True, cwd=str(SRC))
+        line = [ln for ln in p.stdout.splitlines() if "[BANK]" in ln]
+        self.log(f"[BANK] {line[-1].split('[BANK]')[-1].strip() if line else 'rc=' + str(p.returncode)}")
 
     def run_stripcut(self):
         with self.maint_lock:
@@ -500,6 +606,8 @@ class Campaign:
                             continue
                         done_jobs += 1
                         self.bandit.record(strategy, secs, gain)
+                        if msg.startswith("pool "):
+                            self.log(f"[POOL] {strategy:<12} n={n:4d} {msg}")
                         if gain > 0:
                             self.total_gain += gain
                             self.wins_since_merge += 1

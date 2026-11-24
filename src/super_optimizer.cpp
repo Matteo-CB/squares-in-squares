@@ -6,7 +6,7 @@
 // Usage:
 //   ./super_optimizer <mode> <n> <L_bar> <init_file> <out_file> [seed] [time_sec]
 //     mode: shrink | quench | lkick | lns_zone | pit_flip | deep_flip | expand_jitter | repack |
-//           homotopy | homotopy_kick | perturb_shrink | drop_squeeze | insert_relax
+//           homotopy | homotopy_kick | perturb_shrink | island | repair | drop_squeeze | insert_relax
 
 #include <algorithm>
 #include <chrono>
@@ -919,6 +919,200 @@ static double perturb_shrink(SpatialEval& se, State& st, int iters, double L_goa
     return L_best_ps;
 }
 
+// Local relaxation: only the squares within `radius` of (cx, cy) move; the sub-problem
+// holds them plus every square within radius + 1.6 (fixed obstacles), so the cost does
+// not grow with n. Writes the moved squares back; returns the sub-problem residual
+// (the caller re-checks the whole packing when it matters).
+static double relax_local(SpatialEval& se, State& st, double L, double cx, double cy, double radius, int iters) {
+    const double r_free = radius * radius, r_obs = (radius + 1.6) * (radius + 1.6);
+    std::vector<int> ids;
+    std::vector<char> fr;
+    for (int i = 0; i < st.n; ++i) {
+        double dx = st.x[i] - cx, dy = st.y[i] - cy, d2 = dx * dx + dy * dy;
+        if (d2 <= r_obs) { ids.push_back(i); fr.push_back(d2 <= r_free ? 0 : 1); }
+    }
+    if (ids.empty()) return 0.0;
+    State sub;
+    sub.n = static_cast<int>(ids.size());
+    sub.x.resize(sub.n); sub.y.resize(sub.n); sub.a.resize(sub.n);
+    for (int k = 0; k < sub.n; ++k) { sub.x[k] = st.x[ids[k]]; sub.y[k] = st.y[ids[k]]; sub.a[k] = st.a[ids[k]]; }
+    std::vector<char> saved;
+    saved.swap(g_frozen);
+    g_frozen = fr;
+    double mv = 1.0;
+    lbfgs_run(se, sub, L, 0.0, false, iters, mv);
+    g_frozen.swap(saved);
+    for (int k = 0; k < sub.n; ++k) {
+        if (fr[k]) continue;
+        st.x[ids[k]] = sub.x[k]; st.y[ids[k]] = sub.y[k]; st.a[ids[k]] = sub.a[k];
+    }
+    return mv;
+}
+
+// Overlap energy of the whole packing at side L (sum of squared penetrations).
+static double overlap_energy(SpatialEval& se, const State& st, double L, double& mv) {
+    std::vector<double> d1, d2, d3;
+    double gL = 0.0;
+    return se.eval(st, L, 0.0, d1, d2, d3, gL, mv, false);
+}
+
+// Soft-box island GA (after a competitor's CPU port of a public GA, research notes
+// "methods"): a population of 12 states lives in a box slightly BELOW the record side,
+// where no state is feasible yet; each step mutates a tournament winner with one of
+// seven moves (row / ang / jig / twist / cluster / arm / blk, weighted as measured
+// there), relaxes the moved region locally and replaces the worst member when the
+// overlap energy drops. A member reaching zero overlap is a packing below the record;
+// the box then shrinks again. Searching the infeasible side keeps near-misses alive
+// instead of discarding them. Meant for fresh, not fully jammed structures.
+static bool island_ga(SpatialEval& se, const State& start, double L_rec, State& best_out, double& L_out,
+                      int iters, std::mt19937_64& rng, std::chrono::steady_clock::time_point t0, double budget) {
+    const int P = 12, n = start.n;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::normal_distribution<double> nrm(0.0, 1.0);
+    double Lt = L_rec * (1.0 - 3e-5);                  // just below the record; tightened on success
+    std::vector<State> pop(P);
+    std::vector<double> E(P);
+    State base = start;
+    double L0 = normalize_and_measure(base);
+    auto settle = [&](State& s, double L) {
+        double mv = 1.0;
+        lbfgs_run(se, s, L, 0.0, false, iters, mv);
+        return overlap_energy(se, s, L, mv);
+    };
+    for (int p = 0; p < P; ++p) {
+        pop[p] = base;
+        const double sc = Lt / L0, sig = (p == 0) ? 0.0 : 0.004 * p;
+        for (int i = 0; i < n; ++i) {
+            pop[p].x[i] = pop[p].x[i] * sc + sig * nrm(rng);
+            pop[p].y[i] = pop[p].y[i] * sc + sig * nrm(rng);
+            pop[p].a[i] += 0.5 * sig * nrm(rng);
+        }
+        E[p] = settle(pop[p], Lt);
+    }
+    const double wts[7] = {4.56, 3.98, 5.15, 2.33, 1.65, 2.0, 1.0};   // row ang jig twist cluster arm blk
+    const double wsum = 4.56 + 3.98 + 5.15 + 2.33 + 1.65 + 2.0 + 1.0;
+    bool found = false;
+    long steps = 0;
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget) {
+        ++steps;
+        int a = static_cast<int>(rng() % P), b = static_cast<int>(rng() % P);
+        State c = pop[E[a] <= E[b] ? a : b];
+        int sq = static_cast<int>(rng() % n);
+        double cx = c.x[sq], cy = c.y[sq], rad = 2.5;
+        double pick = u01(rng) * wsum;
+        int mv_kind = 0;
+        while (mv_kind < 6 && pick > wts[mv_kind]) { pick -= wts[mv_kind]; ++mv_kind; }
+        switch (mv_kind) {
+        case 0: {                                   // row: slide a line of squares along itself
+            bool horiz = (rng() % 2) == 0;
+            double d = 0.06 * nrm(rng);
+            for (int i = 0; i < n; ++i) {
+                if (horiz && std::abs(c.y[i] - cy) < 0.45 && std::abs(c.x[i] - cx) < 6.0) c.x[i] += d;
+                if (!horiz && std::abs(c.x[i] - cx) < 0.45 && std::abs(c.y[i] - cy) < 6.0) c.y[i] += d;
+            }
+            rad = 6.5;
+            break;
+        }
+        case 1:                                     // ang
+            c.a[sq] += (5.0 * PI / 180.0) * (2.0 * u01(rng) - 1.0);
+            break;
+        case 2:                                     // jig
+            c.x[sq] += 0.04 * nrm(rng);
+            c.y[sq] += 0.04 * nrm(rng);
+            break;
+        case 3: {                                   // twist: rotation decaying with distance
+            double R = 1.5 + 2.5 * u01(rng), ang = (3.0 * PI / 180.0) * (2.0 * u01(rng) - 1.0);
+            for (int i = 0; i < n; ++i) {
+                double dx = c.x[i] - cx, dy = c.y[i] - cy, d = std::sqrt(dx * dx + dy * dy);
+                if (d >= R) continue;
+                double t = (1.0 - d / R) * ang, ct = std::cos(t), st_ = std::sin(t);
+                c.x[i] = cx + ct * dx - st_ * dy;
+                c.y[i] = cy + st_ * dx + ct * dy;
+                c.a[i] += t;
+            }
+            rad = R + 0.5;
+            break;
+        }
+        case 4: {                                   // cluster jitter
+            double R = 1.0 + 1.5 * u01(rng);
+            for (int i = 0; i < n; ++i) {
+                double dx = c.x[i] - cx, dy = c.y[i] - cy;
+                if (dx * dx + dy * dy > R * R) continue;
+                c.x[i] += 0.03 * nrm(rng); c.y[i] += 0.03 * nrm(rng); c.a[i] += 0.02 * nrm(rng);
+            }
+            rad = R + 0.5;
+            break;
+        }
+        case 5: {                                   // arm: take the tilt of a neighbour (or go upright)
+            int nb = -1;
+            double best_d = 1e30;
+            for (int i = 0; i < n; ++i) {
+                if (i == sq) continue;
+                double dx = c.x[i] - cx, dy = c.y[i] - cy, d2 = dx * dx + dy * dy;
+                double da = std::abs(fold_angle(c.a[i]) - fold_angle(c.a[sq]));
+                if (d2 < 2.6 && da > 0.02 && d2 < best_d) { best_d = d2; nb = i; }
+            }
+            c.a[sq] = (nb >= 0) ? c.a[nb] : 0.0;
+            break;
+        }
+        default: {                                  // blk: rigid turn of a same-tilt block
+            double a0 = fold_angle(c.a[sq]);
+            std::vector<int> blk{sq};
+            std::vector<char> in(n, 0);
+            in[sq] = 1;
+            int want = 4 + static_cast<int>(rng() % 37);
+            for (size_t q = 0; q < blk.size() && static_cast<int>(blk.size()) < want; ++q) {
+                for (int i = 0; i < n && static_cast<int>(blk.size()) < want; ++i) {
+                    if (in[i]) continue;
+                    double dx = c.x[i] - c.x[blk[q]], dy = c.y[i] - c.y[blk[q]];
+                    if (dx * dx + dy * dy < 1.7 && std::abs(fold_angle(c.a[i]) - a0) < 0.01) { in[i] = 1; blk.push_back(i); }
+                }
+            }
+            double mx = 0.0, my = 0.0;
+            for (int i : blk) { mx += c.x[i]; my += c.y[i]; }
+            mx /= blk.size(); my /= blk.size();
+            double t = (0.5 + 2.5 * u01(rng)) * PI / 180.0 * ((rng() % 2) ? 1.0 : -1.0);
+            double ct = std::cos(t), st_ = std::sin(t), rmax = 0.0;
+            for (int i : blk) {
+                double dx = c.x[i] - mx, dy = c.y[i] - my;
+                c.x[i] = mx + ct * dx - st_ * dy;
+                c.y[i] = my + st_ * dx + ct * dy;
+                c.a[i] += t;
+                rmax = std::max(rmax, std::sqrt(dx * dx + dy * dy));
+            }
+            cx = mx; cy = my; rad = rmax + 1.5;
+            break;
+        }
+        }
+        relax_local(se, c, Lt, cx, cy, rad, iters);
+        double mvc = 1.0;
+        double Ec = overlap_energy(se, c, Lt, mvc);
+        if (mvc <= 1e-11) {
+            double mv2 = 1.0;
+            lbfgs_run(se, c, Lt, 0.0, false, iters, mv2);
+            double rL = normalize_and_measure(c);
+            if (mv2 <= 1e-11 && rL < L_out - 1e-9 && se.is_strictly_valid(c, rL)) {
+                best_out = c; L_out = rL; found = true;
+                std::cout << "[island n=" << n << " step=" << steps << "] feasible L=" << std::fixed
+                          << std::setprecision(9) << rL << "\n" << std::flush;
+                const double Ln = Lt * (1.0 - 5e-5);     // tighten the box and go on
+                for (int p = 0; p < P; ++p) {
+                    for (int i = 0; i < n; ++i) { pop[p].x[i] *= Ln / Lt; pop[p].y[i] *= Ln / Lt; }
+                    E[p] = settle(pop[p], Ln);
+                }
+                Lt = Ln;
+                continue;
+            }
+        }
+        int worst = static_cast<int>(std::max_element(E.begin(), E.end()) - E.begin());
+        if (Ec < E[worst] - 1e-16) { pop[worst] = c; E[worst] = Ec; }
+    }
+    std::cout << "[island n=" << n << "] steps=" << steps << " best_E=" << std::scientific << std::setprecision(3)
+              << *std::min_element(E.begin(), E.end()) << " box=" << std::fixed << std::setprecision(9) << Lt
+              << "\n" << std::flush;
+    return found;
+}
+
 int main(int argc, char** argv) {
     if (argc < 6) {
         std::cerr << "Usage: " << argv[0]
@@ -1376,21 +1570,12 @@ int main(int argc, char** argv) {
                 cand.x[tgt] += pk.dx;
                 cand.y[tgt] += pk.dy;
                 cand.a[tgt] = pk.a;
-                // re-settle the K nearest squares (target included), the others frozen
-                const int K = std::min(n, 20 + static_cast<int>(rng() % 26));
-                std::vector<int> idx(n);
-                std::iota(idx.begin(), idx.end(), 0);
-                auto d2 = [&](int i) {
-                    double dx = cand.x[i] - cand.x[tgt], dy = cand.y[i] - cand.y[tgt];
-                    return dx * dx + dy * dy;
-                };
-                std::nth_element(idx.begin(), idx.begin() + (K - 1), idx.end(),
-                                 [&](int u, int v) { return d2(u) < d2(v); });
-                g_frozen.assign(n, 1);
-                for (int k = 0; k < K; ++k) g_frozen[idx[k]] = 0;
+                // re-settle the ~20-45 nearest squares (target included) in a local
+                // sub-problem, then check the whole packing
+                const double rad = std::sqrt((20.0 + static_cast<double>(rng() % 26)) / PI) + 0.4;
+                relax_local(se, cand, L_cur, cand.x[tgt], cand.y[tgt], rad, base_iters * 4);
                 double mv = 1.0;
-                lbfgs_run(se, cand, L_cur, 0.0, false, base_iters * 4, mv);
-                g_frozen.clear();
+                overlap_energy(se, cand, L_cur, mv);
                 if (mv > 1e-11) lbfgs_run(se, cand, L_cur, 0.0, false, base_iters * 3, mv);
                 if (mv > 1e-11) {
                     if (mv > 0.03) continue;
@@ -1426,6 +1611,55 @@ int main(int argc, char** argv) {
                   << " walks=" << walks << " no_peak=" << no_peak << " best L=" << std::fixed << std::setprecision(9)
                   << L_best << " target=" << L_bar << "\n" << std::flush;
         improved = (L_best < L_bar - 1e-9) && se.is_strictly_valid(best_st, L_best);
+    } else if (mode == "island") {
+        // Soft-box island GA from the given state (a fresh structure close to the record).
+        State st;
+        if (!load_state(init_file, st) || st.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        L_best = L_bar;
+        improved = island_ga(se, st, L_bar, best_st, L_best, base_iters * 2, rng, t0, time_budget);
+    } else if (mode == "repair") {
+        // init_file: a foreign layout whose raw side L0 beats L_bar but which overlaps a
+        // little (rejected by strict validation). Re-settle it at fixed sides between L0
+        // and L_bar (tightest first); the first strictly valid one is then squeezed.
+        State st;
+        if (!load_state(init_file, st) || st.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        const double L0 = normalize_and_measure(st);
+        if (L0 >= L_bar - 1e-9) return 0;
+        const double fr[6] = {0.0, 0.03, 0.12, 0.35, 0.7, 0.97};
+        for (double f : fr) {
+            double Lt = L0 + f * (L_bar - L0);
+            if (f == 0.0) Lt = L0 * (1.0 + 3e-9);
+            State c = st;
+            const double sc = Lt / L0;
+            for (int i = 0; i < n; ++i) { c.x[i] *= sc; c.y[i] *= sc; }
+            double mv = 1.0;
+            lbfgs_run(se, c, Lt, 0.0, false, base_iters * 6, mv);
+            if (mv > 1e-11) continue;
+            double rL = normalize_and_measure(c);
+            if (rL < L_best - 1e-9 && se.is_strictly_valid(c, rL)) {
+                best_st = c; L_best = rL; improved = true;
+                std::cout << "[repair n=" << n << "] feasible at f=" << f << " L=" << std::fixed
+                          << std::setprecision(9) << L_best << "\n" << std::flush;
+                break;
+            }
+        }
+        const double drops[3] = {0.0001, 0.0004, 0.0015};
+        int k = 0;
+        while (improved) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > time_budget || k >= 9) break;
+            State cand = best_st;
+            hard_box_squeeze(se, cand, L_best, best_st, drops[k % 3], base_iters * 2, t0, time_budget);
+            ++k;
+        }
+        std::cout << "[repair n=" << n << "] L0=" << std::fixed << std::setprecision(9) << L0 << " target=" << L_bar
+                  << " result=" << (improved ? L_best : 0.0) << "\n" << std::flush;
     } else if (mode == "perturb_shrink") {
         // init_file: a loose constructed seed (e.g. band_generator.py). Perturb-and-shrink
         // most of the budget, then kicks + hard-box squeeze from the jammed state reached.
@@ -1458,9 +1692,13 @@ int main(int argc, char** argv) {
             L_best = rL;
             improved = true;
         }
+        // Always hand back the final jammed state (out_file.final) so the caller can keep
+        // promising structures in a pool and continue them later, even when they do not
+        // beat L_bar yet.
+        if (L_ps < 1e29 && se.is_strictly_valid(cur_best, rL)) save_state(out_file + ".final", cur_best, rL);
     } else {
         std::cerr << "Unknown mode: " << mode
-                  << " (expected shrink|quench|homotopy|homotopy_kick|repack|expand_jitter|deep_flip|perturb_shrink|"
+                  << " (expected shrink|quench|homotopy|homotopy_kick|repack|expand_jitter|deep_flip|perturb_shrink|island|repair|"
                      "lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
         return 2;
     }
