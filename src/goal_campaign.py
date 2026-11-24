@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from analytical_generators import propagate_closures_on_dir
-from merger import make_grid_solution, save_atomic_json
+from merger import make_grid_solution, save_atomic_json, read_json_retry
 from validator import baseline_L, canonicalize_squares, compute_bounding_square, puzzle_score
 
 
@@ -35,7 +35,7 @@ def load_all_L(solutions_dir: Path) -> Dict[int, Tuple[float, str]]:
         bl = baseline_L(n)
         jf = solutions_dir / f"n_{n:04d}.json"
         if jf.exists():
-            d = json.loads(jf.read_text(encoding="utf-8"))
+            d = read_json_retry(jf)
             out[n] = (float(d["L"]), str(d.get("method", "unknown")))
         else:
             out[n] = (bl, "grid")
@@ -45,7 +45,7 @@ def load_all_L(solutions_dir: Path) -> Dict[int, Tuple[float, str]]:
 def load_squares(solutions_dir: Path, n: int) -> np.ndarray:
     jf = solutions_dir / f"n_{n:04d}.json"
     if jf.exists():
-        d = json.loads(jf.read_text(encoding="utf-8"))
+        d = read_json_retry(jf)
         return np.asarray(d["squares"], dtype=np.float64)
     return np.asarray(make_grid_solution(n), dtype=np.float64)
 

@@ -24,6 +24,7 @@ import math
 import os
 import sys
 import threading
+import time
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -146,15 +147,72 @@ def save_atomic_json(
     if not res.valid:
         return False, baseline_L(n), f"Rejected by validator: {res.reason}"
 
-    with _lock_for(n):
+    with _lock_for(n), _ProcessLock(target):
         return _write_if_better(target, n, arr, res, method, author, force_overwrite, source)
+
+
+class _ProcessLock:
+    """Cross-process lock on one puzzle file (several campaigns / watches may run at
+    once): exclusive creation of `n_XXXX.json.lock`; a lock older than 120 s is stale."""
+
+    def __init__(self, target: Path, timeout: float = 120.0):
+        self.path = target.with_name(target.name + ".lock")
+        self.timeout = timeout
+        self.fd = None
+
+    def __enter__(self):
+        t0 = time.time()
+        while True:
+            try:
+                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > 120.0:
+                        self.path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if time.time() - t0 > self.timeout:
+                    raise TimeoutError(f"lock {self.path.name} busy")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def read_json_retry(path: Path, tries: int = 40):
+    """Windows: a file being replaced by another process can raise PermissionError."""
+    for i in range(tries):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            time.sleep(0.05 * (i + 1))
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _replace_retry(src: Path, dst: Path, tries: int = 60) -> None:
+    """Windows: os.replace fails while another process holds the target open."""
+    for i in range(tries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            time.sleep(0.05 * (i + 1))
+    src.replace(dst)
 
 
 def _write_if_better(target, n, arr, res, method, author, force_overwrite, source=None):
     incumbent_L = baseline_L(n)
     if target.exists() and not force_overwrite:
         try:
-            old = json.loads(target.read_text(encoding="utf-8"))
+            old = read_json_retry(target)
             incumbent_L = min(incumbent_L, float(old["L"]))
         except Exception as e:
             # Never silently overwrite a file we cannot read: it may hold a better solution.
@@ -181,7 +239,7 @@ def _write_if_better(target, n, arr, res, method, author, force_overwrite, sourc
 
     tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(target)
+    _replace_retry(tmp, target)
     return True, res.L, "saved"
 
 
@@ -211,7 +269,7 @@ def merge_solutions(
     if solutions_dir.exists():
         for jf in sorted(solutions_dir.glob("n_*.json")):
             try:
-                data = json.loads(jf.read_text(encoding="utf-8"))
+                data = read_json_retry(jf)
                 n = int(data["n"])
                 if not (1 <= n <= 1000):
                     continue

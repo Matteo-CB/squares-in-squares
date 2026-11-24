@@ -29,7 +29,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from analytical_generators import propagate_closures_on_dir
-from merger import TEAM_AUTHOR, save_atomic_json
+from merger import TEAM_AUTHOR, read_json_retry, save_atomic_json
 from validator import baseline_L, puzzle_score
 
 EVAND_SOURCE = "evand/square-packing (Erich Friedman & David Ellsworth catalog)"
@@ -106,7 +106,7 @@ def current_best_L(solutions_dir: Path, n: int) -> float:
     best = float(baseline_L(n))
     if jf.exists():
         try:
-            best = min(best, float(json.loads(jf.read_text(encoding="utf-8"))["L"]))
+            best = min(best, float(read_json_retry(jf)["L"]))
         except (OSError, ValueError, KeyError):
             pass
     return best
@@ -130,7 +130,8 @@ def import_submission_csv(csv_path: Path, solutions_dir: Path, method: str,
             continue
         # Cheap pre-filter: strict validation is only worth running when the raw
         # side already beats the stored solution (dilation can only increase L).
-        if raw_side(arr) >= current_best_L(solutions_dir, n) - 1e-9:
+        # 1e-7: skip undilated twins of our own (2e-9 dilated) solutions
+        if raw_side(arr) >= current_best_L(solutions_dir, n) - 1e-7:
             skipped += 1
             continue
         ok, msg = _save_with_fallback(solutions_dir, n, arr, method, source)

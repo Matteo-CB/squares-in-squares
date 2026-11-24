@@ -116,12 +116,15 @@ class LCache:
             for entry in os.scandir(self.solutions):
                 if not (entry.name.startswith("n_") and entry.name.endswith(".json")):
                     continue
-                n = int(entry.name[2:6])
-                mt = entry.stat().st_mtime
-                if self.mtimes.get(n) == mt:
+                try:
+                    n = int(entry.name[2:6])
+                    mt = entry.stat().st_mtime
+                    if self.mtimes.get(n) == mt:
+                        continue
+                    with open(entry.path, "r", encoding="utf-8") as fh:
+                        m = self._re.search(fh.read(400))
+                except (OSError, ValueError):     # being replaced right now: next round
                     continue
-                with open(entry.path, "r", encoding="utf-8") as fh:
-                    m = self._re.search(fh.read(400))
                 if m:
                     self.L[n] = min(float(m.group(1)), float(baseline_L(n)))
                     self.mtimes[n] = mt
@@ -356,6 +359,19 @@ class Campaign:
             self.log(f"[CUT ] decoupe profonde: {wins} gains")
 
     def refresh_public(self):
+        # Exhaustive incremental watch (all notebooks + all datasets), see public_watch.py
+        p = subprocess.run([sys.executable, str(SRC / "public_watch.py"), "--no-merge", "--downloads", "2",
+                            "--workers", "2", "--solutions-dir", str(self.args.solutions_dir)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        done = [ln for ln in p.stdout.splitlines() if "[DONE]" in ln or "[WIN ]" in ln]
+        wins = sum(1 for ln in done if "[WIN ]" in ln)
+        if wins:
+            self.wins_since_merge += wins
+            self.pending_closure = True
+        self.log(f"[PUB ] veille publique: {done[-1].split('[DONE]')[-1].strip() if done else 'rc=' + str(p.returncode)}")
+        return
+
+    def _refresh_public_legacy(self):
         kaggle = shutil.which("kaggle")
         if kaggle is None:
             self.log("[PUB ] CLI kaggle absent, veille publique ignoree")
@@ -444,6 +460,7 @@ class Campaign:
             running = set()
             try:
                 while not STOP.is_set():
+                  try:
                     while len(running) < a.workers and time.time() < deadline:
                         L_map = self.cache.get()
                         n = self.pick_target(L_map)
@@ -453,7 +470,11 @@ class Campaign:
                         break
                     finished, running = concurrent.futures.wait(running, timeout=5, return_when=concurrent.futures.FIRST_COMPLETED)
                     for fut in finished:
-                        strategy, n, gain, secs, msg = fut.result()
+                        try:
+                            strategy, n, gain, secs, msg = fut.result()
+                        except Exception:
+                            self.log(f"[ERR ] job: {traceback.format_exc(limit=3)}")
+                            continue
                         if msg == "n/a":
                             continue
                         done_jobs += 1
@@ -470,6 +491,12 @@ class Campaign:
                         self.log(f"[STAT] jobs={done_jobs} gain=+{self.total_gain:.7f} | {summary}")
                     if time.time() >= deadline and not running:
                         break
+                  except KeyboardInterrupt:
+                    raise
+                  except Exception:
+                    # never let one bad iteration (e.g. a Windows file lock) stop the campaign
+                    self.log(f"[ERR ] boucle principale: {traceback.format_exc(limit=4)}")
+                    time.sleep(2)
             except KeyboardInterrupt:
                 self.log("[STOP] Ctrl+C recu: arret propre (fin des jobs en cours, puis fusion finale)")
                 STOP.set()
@@ -506,7 +533,12 @@ def main() -> int:
     if not args.opt_bin.exists():
         print(f"Binaire introuvable: {args.opt_bin} (compiler avec mingw32-make)")
         return 1
-    Campaign(args).run()
+    camp = Campaign(args)
+    try:
+        camp.run()
+    except Exception:
+        camp.log(f"[FATAL] {traceback.format_exc()}")
+        raise
     return 0
 
 
