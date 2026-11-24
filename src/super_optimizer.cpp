@@ -284,6 +284,17 @@ struct SpatialEval {
     }
 };
 
+// Optional per-square freeze mask (mode "repack"): frozen squares get a zero gradient,
+// so L-BFGS only moves the free ones while still feeling the frozen ones as obstacles.
+static std::vector<char> g_frozen;
+
+static void zero_frozen(std::vector<double>& gx, std::vector<double>& gy, std::vector<double>& ga) {
+    if (g_frozen.empty()) return;
+    for (size_t i = 0; i < g_frozen.size() && i < gx.size(); ++i) {
+        if (g_frozen[i]) { gx[i] = 0.0; gy[i] = 0.0; ga[i] = 0.0; }
+    }
+}
+
 // Simultaneous L-BFGS (m = 10) over (x, y, a, L) if optimize_L==true, else fixed L
 static double lbfgs_run(
     SpatialEval& se, State& st, double& L, double w_L, bool optimize_L,
@@ -304,6 +315,7 @@ static double lbfgs_run(
 
     double gL = 0.0;
     double E = se.eval(st, L, w_L, gx, gy, ga, gL, out_mv, true);
+    zero_frozen(gx, gy, ga);
     if (!optimize_L && out_mv <= 1e-11) return E;
     for (int i = 0; i < n; ++i) {
         g[i] = gx[i]; g[n + i] = gy[i]; g[2 * n + i] = ga[i];
@@ -404,6 +416,7 @@ static double lbfgs_run(
         st = trial;
         L = L_trial;
         E = se.eval(st, L, w_L, gx, gy, ga, gL, out_mv, true);
+        zero_frozen(gx, gy, ga);
         for (int i = 0; i < n; ++i) {
             g_new[i] = gx[i]; g_new[n + i] = gy[i]; g_new[2 * n + i] = ga[i];
         }
@@ -500,6 +513,62 @@ static bool hard_box_squeeze(
         }
     }
     return any;
+}
+
+// Gradual (homotopy) compression from a feasible start: shrink the box by small affine
+// steps and re-equilibrate at fixed L after each one, so a structure can follow a
+// continuous deformation path (e.g. arms re-tilting around a vacancy) instead of being
+// crushed in a single jump. Returns the smallest feasible L reached; st holds it.
+static double homotopy_compress(
+    SpatialEval& se, State& st, int lbfgs_iters, double init_step,
+    std::chrono::steady_clock::time_point t0, double budget
+) {
+    State cur = st;
+    double L = normalize_and_measure(cur);
+    const double L_floor = std::sqrt(static_cast<double>(cur.n)) + 1e-6;
+    // Make the start feasible for TARGET_SIDE squares: inputs certified with a smaller
+    // virtual side (or with exact contacts) are infeasible by ~1e-8..1e-7 along long
+    // contact chains, which would make every compression step fail.
+    {
+        double mv0 = 1.0;
+        State probe = cur;
+        lbfgs_run(se, probe, L, 0.0, false, lbfgs_iters, mv0);
+        double eps = 2e-7;
+        while (mv0 > 1e-11 && eps < 2e-3) {
+            probe = cur;
+            for (int i = 0; i < probe.n; ++i) { probe.x[i] *= (1.0 + eps); probe.y[i] *= (1.0 + eps); }
+            double L_eps = L * (1.0 + eps);
+            lbfgs_run(se, probe, L_eps, 0.0, false, lbfgs_iters, mv0);
+            if (mv0 <= 1e-11) { L = L_eps; break; }
+            eps *= 4.0;
+        }
+        if (mv0 > 1e-11) { st = cur; return L; }
+        cur = probe;
+        double rL = normalize_and_measure(cur);
+        L = std::min(L, rL);
+    }
+    double step = init_step;
+    while (step >= 2e-7) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (elapsed > budget) break;
+        double Lt = L - step;
+        if (Lt <= L_floor) { step *= 0.5; continue; }
+        State trial = cur;
+        double sc = Lt / L;
+        for (int i = 0; i < trial.n; ++i) { trial.x[i] *= sc; trial.y[i] *= sc; }
+        double mv = 1.0;
+        lbfgs_run(se, trial, Lt, 0.0, false, lbfgs_iters, mv);
+        if (mv <= 1e-11) {
+            double rL = normalize_and_measure(trial);
+            cur = trial;
+            L = std::min(Lt, rL);
+            step = std::min(step * 1.5, 0.004);
+        } else {
+            step *= 0.5;
+        }
+    }
+    st = cur;
+    return L;
 }
 
 static bool continuous_shrink(
@@ -730,6 +799,111 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    } else if (mode == "repack") {
+        // init_file: "n" then n lines "x y a m" (m = 1 movable, 0 frozen), box fixed at [0, L_bar].
+        std::ifstream ifs(init_file);
+        int nn = 0;
+        if (!ifs.good() || !(ifs >> nn) || nn != n) { std::cerr << "Failed to load " << init_file << "\n"; return 1; }
+        State base; base.n = n; base.x.resize(n); base.y.resize(n); base.a.resize(n);
+        g_frozen.assign(n, 1);
+        std::vector<int> mov;
+        for (int i = 0; i < n; ++i) {
+            int m = 0;
+            if (!(ifs >> base.x[i] >> base.y[i] >> base.a[i] >> m)) { std::cerr << "bad line\n"; return 1; }
+            if (m) { g_frozen[i] = 0; mov.push_back(i); }
+        }
+        double bx0 = 1e30, bx1 = -1e30, by0 = 1e30, by1 = -1e30, dom = 0.0;
+        for (int i : mov) {
+            bx0 = std::min(bx0, base.x[i]); bx1 = std::max(bx1, base.x[i]);
+            by0 = std::min(by0, base.y[i]); by1 = std::max(by1, base.y[i]);
+            double am = std::fmod(base.a[i], HALF_PI); if (am < 0) am += HALF_PI;
+            if (am > 0.02 && am < HALF_PI - 0.02) dom = am;
+        }
+        bx0 = std::max(0.5, bx0 - 0.3); by0 = std::max(0.5, by0 - 0.3);
+        bx1 = std::min(L_bar - 0.5, bx1 + 0.3); by1 = std::min(L_bar - 0.5, by1 + 0.3);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::normal_distribution<double> nrm(0.0, 1.0);
+        int restarts = 0;
+        double L_fix = L_bar;
+        while (true) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > time_budget) break;
+            State st = base;
+            int strat = restarts % 4;
+            double sig = (restarts / 4) % 3 == 0 ? 0.05 : ((restarts / 4) % 3 == 1 ? 0.15 : 0.35);
+            for (int i : mov) {
+                if (strat <= 1) {                       // jiggle around the given layout
+                    st.x[i] = std::clamp(base.x[i] + sig * nrm(rng), bx0, bx1);
+                    st.y[i] = std::clamp(base.y[i] + sig * nrm(rng), by0, by1);
+                    st.a[i] = base.a[i] + (strat == 0 ? 0.0 : 0.3 * sig * nrm(rng));
+                } else {                                // fresh random layout in the window
+                    st.x[i] = bx0 + (bx1 - bx0) * u01(rng);
+                    st.y[i] = by0 + (by1 - by0) * u01(rng);
+                    double pick = u01(rng);
+                    st.a[i] = (pick < 0.4) ? 0.0 : ((pick < 0.8 || strat == 2) ? dom : HALF_PI * u01(rng));
+                }
+            }
+            double mv = 1.0;
+            lbfgs_run(se, st, L_fix, 0.0, false, base_iters * 4, mv);
+            ++restarts;
+            if (mv <= 1e-11 && se.is_strictly_valid(st, L_fix)) {
+                best_st = st;
+                L_best = L_fix;
+                improved = true;
+                break;
+            }
+        }
+        std::cout << "[repack n=" << n << "] restarts=" << restarts << (improved ? " SUCCESS" : " fail") << "\n" << std::flush;
+    } else if (mode == "homotopy_kick") {
+        // New basin search: gradual compression of a loose start (generator layout, or a
+        // n+1 solution minus one square), then kick/LNS + hard-box squeeze from the jammed
+        // state reached. Output only if the final side beats L_bar.
+        State st;
+        if (!load_state(init_file, st) || st.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        double L_h = homotopy_compress(se, st, base_iters * 3, 0.004, t0, time_budget * 0.45);
+        State cur_best = st;
+        double L_cur = normalize_and_measure(cur_best);
+        L_cur = std::min(L_cur, L_h);
+        int trial = 0;
+        const double drops[4] = {0.0003, 0.001, 0.003, 0.008};
+        while (true) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > time_budget) break;
+            ++trial;
+            State cand = cur_best;
+            int kind = trial % 3;
+            if (kind == 0) apply_lns_zone(cand, L_cur, rng);
+            else if (kind == 1) apply_lkick(cand, L_cur, rng, 0.05, 0.08);
+            else apply_lkick(cand, L_cur, rng, 0.12, 0.20);
+            hard_box_squeeze(se, cand, L_cur, cur_best, drops[trial % 4], base_iters * 2, t0, time_budget);
+        }
+        std::cout << "[homotopy_kick n=" << n << "] homotopy L=" << std::fixed << std::setprecision(9) << L_h
+                  << " final L=" << L_cur << " target=" << L_bar << " trials=" << trial << "\n" << std::flush;
+        double rL = normalize_and_measure(cur_best);
+        if (rL < L_bar - 1e-9 && se.is_strictly_valid(cur_best, rL)) {
+            best_st = cur_best;
+            L_best = rL;
+            improved = true;
+        }
+    } else if (mode == "homotopy") {
+        // init_file holds n squares (typically a n+1 solution with one square removed).
+        State st;
+        if (!load_state(init_file, st) || st.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        double L_reached = homotopy_compress(se, st, base_iters * 3, 0.002, t0, time_budget);
+        std::cout << "[homotopy n=" << n << "] reached L=" << std::fixed << std::setprecision(9)
+                  << L_reached << " (target " << L_bar << ")\n" << std::flush;
+        double rL = normalize_and_measure(st);
+        if (rL < L_bar - 1e-9 && se.is_strictly_valid(st, rL)) {
+            best_st = st;
+            L_best = rL;
+            improved = true;
+        }
     } else if (mode == "drop_squeeze") {
         State big;
         if (!load_state(init_file, big) || big.n != n + 1) return 1;
@@ -815,7 +989,7 @@ int main(int argc, char** argv) {
         }
     } else {
         std::cerr << "Unknown mode: " << mode
-                  << " (expected shrink|quench|lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
+                  << " (expected shrink|quench|homotopy|homotopy_kick|repack|lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
         return 2;
     }
 
