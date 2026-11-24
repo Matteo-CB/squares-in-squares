@@ -195,7 +195,8 @@ def fetch_source(k: str, src: dict, raw: Path, state: dict, force: bool) -> tupl
             target.parent.mkdir(parents=True, exist_ok=True)
 
             def one():
-                run([k, "datasets", "download", "-d", src["ref"], "-f", name, "-p", str(target.parent), "-o", "-q"], timeout=1800)
+                # the CLI recreates the file's sub-folders under -p: give it the dataset root
+                run([k, "datasets", "download", "-d", src["ref"], "-f", name, "-p", str(dest), "-o", "-q"], timeout=1800)
                 z = target.parent / (Path(name).name + ".zip")
                 if z.exists():                       # the CLI zips some single-file downloads
                     try:

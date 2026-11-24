@@ -854,6 +854,109 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "[repack n=" << n << "] restarts=" << restarts << (improved ? " SUCCESS" : " fail") << "\n" << std::flush;
+    } else if (mode == "expand_jitter") {
+        // Escape a jammed contact graph: blow the box up by (1 + eps), jitter every square,
+        // then bring the box back in a few stages while removing overlaps, so squares can
+        // slide past each other and settle into a different contact graph; finish with the
+        // hard-box squeeze. A new basin found at the same side is kept as the current state
+        // now and then (plateau walk) to diversify later trials.
+        State cur;
+        if (!load_state(init_file, cur) || cur.n != n) {
+            std::cerr << "Failed to load init_file " << init_file << "\n";
+            return 1;
+        }
+        double L_cur = normalize_and_measure(cur);
+        {   // make the start feasible for TARGET_SIDE squares (certified with a smaller side)
+            double mv0 = 1.0; State probe = cur;
+            lbfgs_run(se, probe, L_cur, 0.0, false, base_iters * 3, mv0);
+            for (double e = 2e-7; mv0 > 1e-11 && e < 2e-3; e *= 4.0) {
+                probe = cur;
+                for (int i = 0; i < n; ++i) { probe.x[i] *= 1.0 + e; probe.y[i] *= 1.0 + e; }
+                double Le = L_cur * (1.0 + e);
+                lbfgs_run(se, probe, Le, 0.0, false, base_iters * 3, mv0);
+                if (mv0 <= 1e-11) L_cur = Le;
+            }
+            if (mv0 <= 1e-11) cur = probe;
+        }
+        L_best = std::min(L_bar, L_cur);
+        best_st = cur;
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::normal_distribution<double> nrm(0.0, 1.0);
+        const double eps_set[5] = {0.002, 0.006, 0.012, 0.025, 0.05};
+        const double drops[3] = {0.0003, 0.001, 0.003};
+        int trials = 0, same_basins = 0;
+        double min_resid = 1e30;
+        while (true) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > time_budget) break;
+            ++trials;
+            State cand = cur;
+            double eps = eps_set[rng() % 5];
+            double sig = 0.03 + 0.25 * u01(rng) * (eps / 0.05 + 0.2);
+            double sig_a = 0.02 + 0.3 * u01(rng);
+            double Lbig = L_cur * (1.0 + eps);
+            // local or global jitter: half of the trials jitter a disc only
+            bool local = (rng() % 2) == 0;
+            double cx = Lbig * u01(rng), cy = Lbig * u01(rng), r2 = std::pow(2.5 + 6.0 * u01(rng), 2);
+            for (int i = 0; i < n; ++i) {
+                cand.x[i] *= 1.0 + eps; cand.y[i] *= 1.0 + eps;
+                if (local && (cand.x[i] - cx) * (cand.x[i] - cx) + (cand.y[i] - cy) * (cand.y[i] - cy) > r2) continue;
+                cand.x[i] += sig * nrm(rng);
+                cand.y[i] += sig * nrm(rng);
+                cand.a[i] += sig_a * nrm(rng);
+            }
+            // recompress in stages back to the current side
+            const int stages = 6;
+            double mv = 1.0;
+            double Lprev = Lbig;
+            for (int s = 1; s <= stages; ++s) {
+                double Ls = Lbig + (L_cur - Lbig) * static_cast<double>(s) / stages;
+                double sc = Ls / Lprev;
+                for (int i = 0; i < n; ++i) { cand.x[i] *= sc; cand.y[i] *= sc; }
+                lbfgs_run(se, cand, Ls, 0.0, false, base_iters * (s == stages ? 6 : 2), mv);
+                Lprev = Ls;
+            }
+            if (mv < min_resid) min_resid = mv;
+            if (mv > 1e-11) {
+                // Finish like an exact polish would: the residual overlap mv says how far the
+                // new basin is from feasibility; grow the box by just that much and re-settle.
+                if (mv > 0.02) continue;
+                double L_try = L_cur * (1.0 + 1.05 * mv + 3e-9);
+                double sc = L_try / L_cur;
+                for (int i = 0; i < n; ++i) { cand.x[i] *= sc; cand.y[i] *= sc; }
+                lbfgs_run(se, cand, L_try, 0.0, false, base_iters * 4, mv);
+                if (mv > 1e-11) continue;
+                double Lf = normalize_and_measure(cand);
+                if (Lf >= L_best - 1e-9) {
+                    // Metropolis basin hop: sometimes continue from a slightly worse basin
+                    // (the best state is never degraded, only the walker moves).
+                    double T = 3e-4 * L_cur / 30.0;
+                    if (u01(rng) < std::exp(-(Lf - L_cur) / T)) {
+                        cur = cand; L_cur = Lf; ++same_basins;
+                    }
+                    continue;
+                }
+            }
+            double Lc = normalize_and_measure(cand);
+            if (Lc < L_best - 1e-9 && se.is_strictly_valid(cand, Lc)) {
+                best_st = cand; L_best = Lc; cur = cand; L_cur = Lc;
+                std::cout << "[expand_jitter n=" << n << " t=" << std::fixed << std::setprecision(1) << elapsed
+                          << "s eps=" << eps << "] NEW L=" << std::setprecision(9) << L_best << "\n" << std::flush;
+            }
+            State sq_from = cand;
+            if (hard_box_squeeze(se, sq_from, L_best, best_st, drops[trials % 3], base_iters * 2, t0, time_budget)) {
+                cur = best_st; L_cur = L_best;
+                std::cout << "[expand_jitter n=" << n << " t=" << std::fixed << std::setprecision(1) << elapsed
+                          << "s eps=" << eps << "] squeezed L=" << std::setprecision(9) << L_best << "\n" << std::flush;
+            } else if (u01(rng) < 0.25) {
+                cur = cand;                              // plateau walk: new basin, same side
+                ++same_basins;
+            }
+        }
+        std::cout << "[expand_jitter n=" << n << "] trials=" << trials << " plateau_moves=" << same_basins
+                  << " min_resid=" << std::scientific << std::setprecision(2) << min_resid
+                  << " best L=" << std::fixed << std::setprecision(9) << L_best << " target=" << L_bar << "\n" << std::flush;
+        improved = (L_best < L_bar - 1e-9) && se.is_strictly_valid(best_st, L_best);
     } else if (mode == "homotopy_kick") {
         // New basin search: gradual compression of a loose start (generator layout, or a
         // n+1 solution minus one square), then kick/LNS + hard-box squeeze from the jammed
@@ -989,7 +1092,7 @@ int main(int argc, char** argv) {
         }
     } else {
         std::cerr << "Unknown mode: " << mode
-                  << " (expected shrink|quench|homotopy|homotopy_kick|repack|lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
+                  << " (expected shrink|quench|homotopy|homotopy_kick|repack|expand_jitter|lkick|lns_zone|pit_flip|drop_squeeze|insert_relax)\n";
         return 2;
     }
 

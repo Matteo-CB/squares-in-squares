@@ -17,6 +17,8 @@ Strategies (all certified through merger.save_atomic_json, strict and monotone):
   generator               two-arm generator start (random widths/phases), homotopy + kicks
   slack_insert            S_{n-1} dilated to a side between L(n-1) and L(n), one square
                           added in the freest window, local repack with the rest frozen
+  expand                  blow the box up by 1+eps, jitter, recompress in stages, polish to
+                          feasibility, Metropolis walk between basins, hard-box squeeze
 Maintenance (background thread): downward/upward closures after wins, deep strip cut,
 hourly merge + strict CSV validation, public notebook refresh every few hours,
 optional Kaggle submission and Google Drive (desktop mount) sync.
@@ -56,10 +58,10 @@ from goal_campaign import load_all_L, load_squares, write_state_file  # noqa: E4
 from merger import make_grid_solution, merge_solutions, save_atomic_json  # noqa: E402
 from validator import baseline_L, puzzle_score  # noqa: E402
 
-STRATEGIES = ["lkick", "lns", "pit", "insert", "drop", "vacancy", "generator", "slack_insert"]
+STRATEGIES = ["lkick", "lns", "pit", "insert", "drop", "vacancy", "generator", "slack_insert", "expand"]
 MODE_OF = {"lkick": "lkick", "lns": "lns_zone", "pit": "pit_flip", "insert": "insert_relax",
            "drop": "drop_squeeze", "vacancy": "homotopy_kick", "generator": "homotopy_kick",
-           "slack_insert": "repack"}
+           "slack_insert": "repack", "expand": "expand_jitter"}
 
 STOP = threading.Event()
 LOG_LOCK = threading.Lock()
@@ -212,7 +214,7 @@ def build_job(strategy: str, n: int, L_map: dict, args, rng: random.Random):
     """Return (mode, n, L_bar, arr, movable) or None when the strategy does not apply."""
     sol = args.solutions_dir
     L_n = L_map[n][0]
-    if strategy in ("lkick", "lns", "pit"):
+    if strategy in ("lkick", "lns", "pit", "expand"):
         return MODE_OF[strategy], n, L_n, squares_of(sol, n), None
     if strategy == "insert":
         if n - 1 < 4:
